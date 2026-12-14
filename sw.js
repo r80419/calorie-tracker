@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'calorie-tracker-';
-const CACHE_NAME = 'calorie-tracker-v1';
+const CACHE_NAME = 'calorie-tracker-v2';
 
 const PRECACHE_URLS = [
   './',

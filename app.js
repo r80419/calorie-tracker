@@ -3,6 +3,10 @@
 
   const STATE_KEY = 'calorie_tracker_v1_state';
   const API_KEY_STORAGE = 'calorie_tracker_v1_api_key';
+  const GH_TOKEN_STORAGE = 'calorie_tracker_v1_github_token';
+  const GH_GIST_STORAGE = 'calorie_tracker_v1_gist_id';
+  const GH_LAST_SYNC_STORAGE = 'calorie_tracker_v1_last_sync';
+  const GIST_FILENAME = 'calorie_tracker_sync.json';
   const CORRUPT_BACKUP_KEY = 'calorie_tracker_v1_corrupt_backup';
   const CATEGORIES = ['早餐', '午餐', '晚餐', '點心'];
   const PLACEHOLDER_NAMES = new Set(['早餐', '午餐', '晚餐', '點心', '點心／跑後']);
@@ -200,11 +204,13 @@
   function createEmptyState() {
     return {
       initialized: true,
+      updatedAt: Date.now(),
       goals: createDefaultGoals(),
       activeKcalByDate: {},
       recordsByDate: {},
       favorites: [],
-      hiddenFavorites: []
+      hiddenFavorites: [],
+      deletedIds: {}
     };
   }
 
@@ -290,7 +296,8 @@
           kcal: parseField(item.kcal, true),
           pro: parseField(item.pro, false),
           carb: parseField(item.carb, false),
-          fat: parseField(item.fat, false)
+          fat: parseField(item.fat, false),
+          updatedAt: parseStrictNonNeg(item.updatedAt) ?? 0
         });
       }
       if (cleanedList.length > 0) {
@@ -366,15 +373,26 @@
       }
     }
 
+    const cleanDeletedIds = {};
+    if (isPlainObject(raw.deletedIds)) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      for (const [did, ts] of Object.entries(raw.deletedIds)) {
+        const n = parseStrictNonNeg(ts);
+        if (did && n !== null && n >= cutoff) cleanDeletedIds[did] = roundInt(n);
+      }
+    }
+
     return {
       ok: true,
       state: {
         initialized: true,
+        updatedAt: parseStrictNonNeg(raw.updatedAt) ?? Date.now(),
         goals,
         activeKcalByDate: cleanActive,
         recordsByDate: cleanRecordsByDate,
         favorites,
-        hiddenFavorites
+        hiddenFavorites,
+        deletedIds: cleanDeletedIds
       },
       meta: { skippedBadDays, skippedBadItems, excludedCardio, fixedNutrientFields, favFormatWarn }
     };
@@ -421,6 +439,7 @@
       showToast('目前無法儲存資料', 'error');
       return false;
     }
+    appState.updatedAt = Date.now();
     const ok = safeSetItem(STATE_KEY, JSON.stringify(appState));
     if (!ok) {
       showToast('儲存失敗：本機儲存空間不足或受限', 'error');
@@ -842,7 +861,8 @@
       kcal: roundInt(item.kcal * favMultiplier),
       pro: round1(item.pro * favMultiplier),
       carb: round1(item.carb * favMultiplier),
-      fat: round1(item.fat * favMultiplier)
+      fat: round1(item.fat * favMultiplier),
+      updatedAt: Date.now()
     };
     if (!appState.recordsByDate[selectedDate]) appState.recordsByDate[selectedDate] = [];
     appState.recordsByDate[selectedDate].push(entry);
@@ -1109,7 +1129,8 @@
       kcal: kcalP.value,
       pro: proP.value,
       carb: carbP.value,
-      fat: fatP.value
+      fat: fatP.value,
+      updatedAt: Date.now()
     };
 
     const targetDate = editingMealCtx ? editingMealCtx.dateISO : selectedDate;
@@ -1137,6 +1158,8 @@
     const list = (appState.recordsByDate[dateISO] || []).filter((r) => r.id !== id);
     if (list.length > 0) appState.recordsByDate[dateISO] = list;
     else delete appState.recordsByDate[dateISO];
+    if (!appState.deletedIds) appState.deletedIds = {};
+    appState.deletedIds[id] = Date.now();
 
     if (persistState()) {
       closeModal('modal-meal');
@@ -1525,7 +1548,8 @@
       kcal: kcalP.value,
       pro: proP.value,
       carb: carbP.value,
-      fat: fatP.value
+      fat: fatP.value,
+      updatedAt: Date.now()
     };
 
     if (!appState.recordsByDate[selectedDate]) appState.recordsByDate[selectedDate] = [];
@@ -1790,6 +1814,12 @@
     document.getElementById('set-carb-target').value = String(g.carbTarget);
     document.getElementById('set-fat-target').value = String(g.fatTarget);
     document.getElementById('set-api-key').value = getApiKey();
+    const ghTokenRes = safeGetItem(GH_TOKEN_STORAGE);
+    const ghGistRes = safeGetItem(GH_GIST_STORAGE);
+    const lastSyncRes = safeGetItem(GH_LAST_SYNC_STORAGE);
+    document.getElementById('set-gh-token').value = (ghTokenRes.ok && ghTokenRes.value) || '';
+    document.getElementById('set-gh-gist-id').value = (ghGistRes.ok && ghGistRes.value) || '';
+    document.getElementById('sync-last-time').textContent = (lastSyncRes.ok && lastSyncRes.value) ? `上次同步 ${lastSyncRes.value}` : '尚未同步';
     document.getElementById('export-fallback-wrap').classList.add('hidden');
     document.getElementById('import-json-text').value = '';
     openModal('modal-settings');
@@ -1841,6 +1871,17 @@
     if (rawKey) safeSetItem(API_KEY_STORAGE, rawKey);
     else safeRemoveItem(API_KEY_STORAGE);
 
+    const ghToken = sanitizeApiKey(document.getElementById('set-gh-token').value);
+    if (ghToken && !isValidAsciiKey(ghToken)) {
+      showToast('GitHub Token 格式錯誤', 'error');
+      return;
+    }
+    const ghGistId = sanitizeApiKey(document.getElementById('set-gh-gist-id').value);
+    if (ghToken) safeSetItem(GH_TOKEN_STORAGE, ghToken);
+    else safeRemoveItem(GH_TOKEN_STORAGE);
+    if (ghGistId) safeSetItem(GH_GIST_STORAGE, ghGistId);
+    else safeRemoveItem(GH_GIST_STORAGE);
+
     appState.goals = {
       useDynamicLimit: document.getElementById('set-use-dynamic').checked,
       bmr,
@@ -1862,12 +1903,173 @@
 
   function buildExportPayload() {
     return JSON.stringify({
+      updatedAt: appState.updatedAt || Date.now(),
       goals: appState.goals,
       activeKcalByDate: appState.activeKcalByDate,
       recordsByDate: appState.recordsByDate,
       favorites: appState.favorites,
-      hiddenFavorites: appState.hiddenFavorites
+      hiddenFavorites: appState.hiddenFavorites,
+      deletedIds: appState.deletedIds || {}
     }, null, 2);
+  }
+
+  // -------------------- GitHub Gist 跨裝置同步 --------------------
+  function mergeSyncStates(local, remote) {
+    const mergedDeleted = { ...(local.deletedIds || {}) };
+    for (const [id, ts] of Object.entries(remote.deletedIds || {})) {
+      if (!mergedDeleted[id] || ts > mergedDeleted[id]) {
+        mergedDeleted[id] = ts;
+      }
+    }
+
+    const allDates = new Set([
+      ...Object.keys(local.recordsByDate || {}),
+      ...Object.keys(remote.recordsByDate || {})
+    ]);
+    const mergedRecords = {};
+    for (const d of allDates) {
+      const byId = new Map();
+      for (const r of (remote.recordsByDate[d] || [])) {
+        byId.set(r.id, r);
+      }
+      for (const r of (local.recordsByDate[d] || [])) {
+        const existing = byId.get(r.id);
+        if (!existing || (r.updatedAt || 0) >= (existing.updatedAt || 0)) {
+          byId.set(r.id, r);
+        }
+      }
+      const list = [];
+      for (const r of byId.values()) {
+        const delTs = mergedDeleted[r.id] || 0;
+        if (delTs > 0 && delTs >= (r.updatedAt || 0)) continue;
+        list.push(r);
+      }
+      if (list.length > 0) mergedRecords[d] = list;
+    }
+
+    const remoteNewer = (remote.updatedAt || 0) > (local.updatedAt || 0);
+    const mergedActive = remoteNewer
+      ? { ...local.activeKcalByDate, ...remote.activeKcalByDate }
+      : { ...remote.activeKcalByDate, ...local.activeKcalByDate };
+
+    return {
+      initialized: true,
+      updatedAt: Date.now(),
+      goals: remoteNewer ? { ...remote.goals } : { ...local.goals },
+      activeKcalByDate: mergedActive,
+      recordsByDate: mergedRecords,
+      favorites: remoteNewer ? [...remote.favorites] : [...local.favorites],
+      hiddenFavorites: Array.from(new Set([...(local.hiddenFavorites || []), ...(remote.hiddenFavorites || [])])),
+      deletedIds: mergedDeleted
+    };
+  }
+
+  async function syncWithGitHubGist(mode) {
+    if (mode !== 'pull' && !ensureWritable()) return;
+    if (navigator.onLine === false) {
+      showToast('目前為離線狀態，無法連線 GitHub 同步', 'error');
+      return;
+    }
+
+    const token = sanitizeApiKey(document.getElementById('set-gh-token').value);
+    let gistId = sanitizeApiKey(document.getElementById('set-gh-gist-id').value);
+    if (!token || !isValidAsciiKey(token)) {
+      showToast('請先輸入有效的 GitHub Token（需含 gist 權限）', 'error');
+      return;
+    }
+    if ((mode === 'pull') && !gistId) {
+      showToast('從雲端覆蓋前請先填入 Gist ID', 'error');
+      return;
+    }
+
+    if (mode === 'pull') {
+      const yes = await askConfirm('確定要用雲端 Gist 的資料覆蓋本機嗎？', '確認從雲端覆蓋');
+      if (!yes) return;
+    } else if (mode === 'push' && gistId) {
+      const yes = await askConfirm('確定要用本機資料強制覆蓋雲端 Gist 嗎？', '確認覆蓋雲端');
+      if (!yes) return;
+    }
+
+    const btns = ['btn-gist-sync', 'btn-gist-pull', 'btn-gist-push'].map((id) => document.getElementById(id));
+    btns.forEach((b) => { b.disabled = true; });
+
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'Content-Type': 'application/json'
+    };
+
+    try {
+      let remoteState = null;
+      if (gistId && mode !== 'push') {
+        const res = await fetch(`https://api.github.com/gists/${gistId}`, { headers });
+        if (!res.ok) throw new Error(`讀取 Gist 失敗 (${res.status})`);
+        const gist = await res.json();
+        const fileObj = gist.files && gist.files[GIST_FILENAME];
+        if (fileObj && fileObj.content) {
+          const parsed = JSON.parse(fileObj.content);
+          const norm = normalizeStateData(parsed, appState, true);
+          if (!norm.ok) throw new Error(norm.error || '雲端資料格式錯誤');
+          remoteState = norm.state;
+        }
+      }
+
+      if (mode === 'pull') {
+        if (!remoteState) throw new Error('雲端 Gist 內沒有有效的備份檔案');
+        isReadOnlyMode = false;
+        corruptRawString = '';
+        safeRemoveItem(CORRUPT_BACKUP_KEY);
+        appState = remoteState;
+        if (!persistState()) return;
+      } else {
+        const nextState = (mode === 'merge' && remoteState)
+          ? mergeSyncStates(appState, remoteState)
+          : { ...appState, updatedAt: Date.now() };
+        appState = nextState;
+        if (!persistState()) return;
+
+        const bodyPayload = {
+          description: 'Daily Calorie Tracker Sync Data',
+          files: {
+            [GIST_FILENAME]: { content: buildExportPayload() }
+          }
+        };
+
+        if (gistId) {
+          const patchRes = await fetch(`https://api.github.com/gists/${gistId}`, {
+            method: 'PATCH',
+            headers,
+            body: JSON.stringify(bodyPayload)
+          });
+          if (!patchRes.ok) throw new Error(`更新 Gist 失敗 (${patchRes.status})`);
+        } else {
+          const createRes = await fetch('https://api.github.com/gists', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ ...bodyPayload, public: false })
+          });
+          if (!createRes.ok) throw new Error(`建立私人 Gist 失敗 (${createRes.status})`);
+          const created = await createRes.json();
+          gistId = created.id;
+          document.getElementById('set-gh-gist-id').value = gistId;
+        }
+      }
+
+      safeSetItem(GH_TOKEN_STORAGE, token);
+      if (gistId) safeSetItem(GH_GIST_STORAGE, gistId);
+      const nowStr = new Date().toLocaleTimeString('zh-TW', { hour12: false });
+      const syncLabel = `${getTodayISO()} ${nowStr}`;
+      safeSetItem(GH_LAST_SYNC_STORAGE, syncLabel);
+      document.getElementById('sync-last-time').textContent = `上次同步 ${syncLabel}`;
+
+      syncActiveInputFromState();
+      renderAll();
+      showToast(mode === 'pull' ? '已從雲端還原資料' : 'GitHub 雲端同步完成');
+    } catch (err) {
+      showToast(err.message || '雲端同步失敗', 'error');
+    } finally {
+      btns.forEach((b) => { b.disabled = false; });
+    }
   }
 
   async function handleExportFile() {
@@ -2219,6 +2421,11 @@
     });
 
     document.getElementById('btn-request-clear-all').addEventListener('click', handleClearAllRecords);
+
+    // GitHub Gist 雲端同步
+    document.getElementById('btn-gist-sync').addEventListener('click', () => syncWithGitHubGist('merge'));
+    document.getElementById('btn-gist-pull').addEventListener('click', () => syncWithGitHubGist('pull'));
+    document.getElementById('btn-gist-push').addEventListener('click', () => syncWithGitHubGist('push'));
 
     // 彈窗關閉與雙層確認
     document.querySelectorAll('[data-close]').forEach((btn) => {

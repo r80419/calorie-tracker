@@ -603,6 +603,28 @@
           </div>
         </div>
 
+        <!-- GitHub Gist 跨裝置雲端同步 -->
+        <div class="divider"></div>
+        <div class="space-y-md">
+          <div class="card-header-row">
+            <span class="label-sm">跨裝置雲端同步 (GitHub Gist)</span>
+            <span id="sync-last-time" class="label-xs tabular-nums">尚未同步</span>
+          </div>
+          <div class="field-group">
+            <label for="set-gh-token" class="field-label">GitHub Token（僅需 gist 權限，存於本機）</label>
+            <input id="set-gh-token" type="password" autocomplete="off" class="text-input" placeholder="ghp_..." />
+          </div>
+          <div class="field-group">
+            <label for="set-gh-gist-id" class="field-label">Gist ID（首次同步留空將自動建立私人 Gist）</label>
+            <input id="set-gh-gist-id" type="text" autocomplete="off" class="text-input tabular-nums" placeholder="自動建立或貼上另一台裝置的 Gist ID" />
+          </div>
+          <div class="btn-row-wrap">
+            <button id="btn-gist-sync" type="button" class="btn btn-primary btn-sm">立即雙向同步</button>
+            <button id="btn-gist-pull" type="button" class="btn btn-outline btn-sm">從雲端覆蓋本機</button>
+            <button id="btn-gist-push" type="button" class="btn btn-outline btn-sm">以本機覆蓋雲端</button>
+          </div>
+        </div>
+
         <!-- 資料匯出／匯入／清空 -->
         <div class="divider"></div>
         <div class="space-y-md">
