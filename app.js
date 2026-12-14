@@ -1977,10 +1977,6 @@
       showToast('請先輸入有效的 GitHub Token（需含 gist 權限）', 'error');
       return;
     }
-    if ((mode === 'pull') && !gistId) {
-      showToast('從雲端覆蓋前請先填入 Gist ID', 'error');
-      return;
-    }
 
     if (mode === 'pull') {
       const yes = await askConfirm('確定要用雲端 Gist 的資料覆蓋本機嗎？', '確認從雲端覆蓋');
@@ -2000,6 +1996,22 @@
     };
 
     try {
+      // 若未填 Gist ID，先自動搜尋帳號內既有的 calorie_tracker_sync.json
+      if (!gistId) {
+        const listRes = await fetch('https://api.github.com/gists?per_page=100', { headers });
+        if (!listRes.ok) throw new Error(`搜尋既有 Gist 失敗 (${listRes.status})`);
+        const gists = await listRes.json();
+        const found = Array.isArray(gists)
+          ? gists.find((g) => g && g.files && g.files[GIST_FILENAME])
+          : null;
+        if (found) {
+          gistId = found.id;
+          document.getElementById('set-gh-gist-id').value = gistId;
+        } else if (mode === 'pull') {
+          throw new Error('找不到雲端備份 Gist，請先在另一台裝置同步或填入 Gist ID');
+        }
+      }
+
       let remoteState = null;
       if (gistId && mode !== 'push') {
         const res = await fetch(`https://api.github.com/gists/${gistId}`, { headers });
