@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>每日熱量決策</title>
+  <meta name="theme-color" content="#F8F9FA" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="熱量決策" />
+  <meta name="robots" content="noindex, nofollow" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" type="image/png" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="stylesheet" href="style.css" />
+  <script defer src="vendor/chart.umd.min.js"></script>
+  <script defer src="seed-data.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <!-- 頁首常駐橫幅區：SW 更新 / 唯讀降級 / 無法儲存 -->
+  <div id="top-banners" class="top-banners">
+    <div id="banner-sw-update" class="top-banner hidden" role="status">
+      <span class="banner-text">已有新版應用程式可用</span>
+      <button id="btn-sw-reload" type="button" class="btn btn-primary btn-sm">立即更新</button>
+    </div>
+    <div id="banner-readonly" class="top-banner top-banner-danger hidden" role="alert">
+      <div class="banner-readonly-msg">偵測到本機資料異常，已切換為唯讀保護模式，避免覆蓋原有資料。</div>
+      <div class="banner-readonly-actions">
+        <button id="btn-export-corrupt" type="button" class="btn btn-outline btn-sm">匯出損毀備份</button>
+        <button id="btn-corrupt-import" type="button" class="btn btn-primary btn-sm">匯入 JSON 還原</button>
+        <button id="btn-corrupt-reset" type="button" class="btn btn-danger-outline btn-sm">確認重置為空白狀態</button>
+      </div>
+    </div>
+    <div id="banner-storage-blocked" class="top-banner top-banner-danger hidden" role="alert">
+      <span class="banner-text">目前無法儲存資料（瀏覽器限制本機儲存空間）</span>
+    </div>
+  </div>
+
+  <!-- 三頁共用頂部列 -->
+  <header class="app-header">
+    <div class="header-row-1">
+      <h1 class="app-title">熱量決策</h1>
+      <button id="btn-open-settings" type="button" class="btn btn-outline btn-icon-text" aria-label="設定">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+        <span>設定</span>
+      </button>
+    </div>
+
+    <div class="header-row-2">
+      <button id="btn-prev-day" type="button" class="date-nav-btn" aria-label="前一天">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"></polyline></svg>
+      </button>
+      <div class="date-picker-wrap">
+        <input id="date-picker" type="date" class="date-input tabular-nums" aria-label="選擇日期" />
+        <span id="today-tag" class="badge-tag hidden">今天</span>
+      </div>
+      <button id="btn-next-day" type="button" class="date-nav-btn" aria-label="後一天">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="main-container">
+    <!-- ==================== 分頁一：今日結算 ==================== -->
+    <section id="tab-today" class="tab-panel active">
+      <!-- 今日剩餘額度總覽卡 -->
+      <div class="card space-y-lg">
+        <div class="summary-top">
+          <div>
+            <div id="rem-label" class="label-muted">今日剩餘可用熱量</div>
+            <div class="summary-hero-row">
+              <span id="rem-kcal-val" class="hero-number tabular-nums">0</span>
+              <span class="hero-unit">kcal</span>
+            </div>
+          </div>
+          <div class="summary-right">
+            <div class="label-muted">已攝取 / 紅線上限</div>
+            <div id="consumed-limit-val" class="summary-ratio tabular-nums">0 / 1,450</div>
+            <div id="goal-range-val" class="label-xs tabular-nums">目標區間 1,350–1,450</div>
+          </div>
+        </div>
+
+        <div class="progress-track">
+          <div id="cal-progress-fill" class="progress-fill" style="width: 0%;"></div>
+        </div>
+
+        <!-- 四大營養素進度指標 -->
+        <div class="macro-grid">
+          <div class="macro-item">
+            <div class="macro-head">
+              <span class="label-muted">已攝取熱量</span>
+              <span id="kpi-cal-status" class="status-pill">達標中</span>
+            </div>
+            <div class="macro-val tabular-nums"><span id="kpi-cal-val">0</span> <span class="unit">kcal</span></div>
+            <div class="progress-track progress-track-sm">
+              <div id="kpi-cal-bar" class="progress-fill" style="width: 0%;"></div>
+            </div>
+          </div>
+
+          <div class="macro-item">
+            <div class="macro-head">
+              <span class="label-muted">蛋白質</span>
+              <span id="kpi-pro-status" class="status-pill hidden">已達標</span>
+            </div>
+            <div class="macro-val tabular-nums"><span id="kpi-pro-val">0.0</span> <span id="kpi-pro-target" class="unit">/ 75–105g</span></div>
+            <div class="progress-track progress-track-sm">
+              <div id="kpi-pro-bar" class="progress-fill" style="width: 0%;"></div>
+            </div>
+          </div>
+
+          <div class="macro-item">
+            <div class="macro-head">
+              <span class="label-muted">碳水化合物</span>
+              <span id="kpi-carb-status" class="status-pill hidden">超標</span>
+            </div>
+            <div class="macro-val tabular-nums"><span id="kpi-carb-val">0.0</span> <span id="kpi-carb-target" class="unit">/ 160g</span></div>
+            <div class="progress-track progress-track-sm">
+              <div id="kpi-carb-bar" class="progress-fill" style="width: 0%;"></div>
+            </div>
+          </div>
+
+          <div class="macro-item">
+            <div class="macro-head">
+              <span class="label-muted">脂肪</span>
+              <span id="kpi-fat-status" class="status-pill hidden">超標</span>
+            </div>
+            <div class="macro-val tabular-nums"><span id="kpi-fat-val">0.0</span> <span id="kpi-fat-target" class="unit">/ 85g</span></div>
+            <div class="progress-track progress-track-sm">
+              <div id="kpi-fat-bar" class="progress-fill" style="width: 0%;"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 動態熱量紅線 (TDEE) 區塊 -->
+      <div class="card space-y-md">
+        <div class="card-header-row">
+          <div>
+            <h2 class="card-title">動態熱量紅線 (TDEE)</h2>
+            <p id="tdee-subtitle" class="label-xs">BMR + 今日運動大卡 - 赤字 = 今日紅線</p>
+          </div>
+          <label class="switch" aria-label="切換動態熱量紅線">
+            <input id="toggle-dynamic" type="checkbox" />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+
+        <div id="tdee-body" class="tdee-body space-y-md">
+          <div class="formula-box tabular-nums">
+            <span>BMR <strong id="tdee-bmr">1,210</strong></span>
+            <span class="op">+</span>
+            <span>運動 <strong id="tdee-active">0</strong></span>
+            <span class="op">-</span>
+            <span>赤字 <strong id="tdee-deficit">300</strong></span>
+            <span class="op">=</span>
+            <strong id="tdee-result" class="tdee-result">910 kcal</strong>
+            <span id="tdee-floor-note" class="floor-note hidden">（保底 800）</span>
+          </div>
+
+          <div class="tdee-input-row">
+            <div class="input-with-unit">
+              <label for="input-active-kcal" class="input-prefix">今日運動大卡</label>
+              <input id="input-active-kcal" type="text" inputmode="numeric" placeholder="0" class="text-input-bare tabular-nums text-right" />
+              <span class="input-suffix">kcal</span>
+            </div>
+            <button id="btn-apply-active" type="button" class="btn btn-outline">套用</button>
+          </div>
+
+          <div id="active-draft-hint" class="draft-hint hidden">尚未套用變更，請點「套用」或快捷鈕儲存</div>
+
+          <div class="quick-kcal-row">
+            <button type="button" data-add-kcal="50" class="btn btn-outline btn-sm quick-kcal-btn tabular-nums">+50</button>
+            <button type="button" data-add-kcal="100" class="btn btn-outline btn-sm quick-kcal-btn tabular-nums">+100</button>
+            <button type="button" data-add-kcal="200" class="btn btn-outline btn-sm quick-kcal-btn tabular-nums">+200</button>
+            <button id="btn-reset-active" type="button" class="btn btn-outline btn-sm">歸零</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 記帳入口區塊 -->
+      <div class="card space-y-md">
+        <div class="card-header-row">
+          <div>
+            <h2 class="card-title">記帳入口</h2>
+            <p class="label-xs">拍照或文字由 AI 估算，也可直接手動輸入</p>
+          </div>
+          <button id="btn-open-manual" type="button" class="btn btn-outline btn-sm">+ 手動輸入</button>
+        </div>
+
+        <div class="ai-controls-row">
+          <select id="ai-meal-category" class="select-input" aria-label="選擇餐別">
+            <option value="早餐">早餐</option>
+            <option value="午餐">午餐</option>
+            <option value="晚餐">晚餐</option>
+            <option value="點心">點心</option>
+          </select>
+
+          <input id="ai-photo-input" type="file" accept="image/*" class="hidden" />
+          <label id="lbl-photo-input" for="ai-photo-input" class="btn btn-outline btn-icon-text cursor-pointer">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+              <circle cx="12" cy="13" r="4"></circle>
+            </svg>
+            <span>拍照 / 選圖</span>
+          </label>
+        </div>
+
+        <div id="ai-photo-preview-wrap" class="photo-preview-wrap hidden">
+          <img id="ai-photo-preview-img" src="" alt="餐點預覽" class="photo-thumb" />
+          <div class="photo-preview-meta">
+            <div class="label-sm">已選取餐點圖片</div>
+            <div class="label-xs">可在下方補充份量說明</div>
+          </div>
+          <button id="btn-remove-photo" type="button" class="btn btn-outline btn-sm">移除圖片</button>
+        </div>
+
+        <div class="ai-input-stack">
+          <textarea id="ai-text-input" rows="2" class="textarea-input" placeholder="輸入餐點描述或補充份量（例：無糖豆漿 400ml + 水煮蛋 2 顆）"></textarea>
+          <button id="btn-ai-analyze" type="button" class="btn btn-primary btn-full">AI 分析</button>
+          <div id="ai-availability-hint" class="label-xs hidden"></div>
+        </div>
+
+        <!-- AI 預覽卡片 -->
+        <div id="ai-preview-card" class="ai-preview-card hidden space-y-md">
+          <div class="card-header-row">
+            <div>
+              <h3 class="card-title">AI 分析預覽</h3>
+              <div id="ai-preview-date-label" class="label-xs tabular-nums">寫入日期：2026-12-14</div>
+            </div>
+            <select id="preview-category" class="select-input select-sm" aria-label="預覽餐別">
+              <option value="早餐">早餐</option>
+              <option value="午餐">午餐</option>
+              <option value="晚餐">晚餐</option>
+              <option value="點心">點心</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label for="preview-title" class="field-label">餐點名稱</label>
+            <input id="preview-title" type="text" class="text-input" />
+          </div>
+
+          <ul id="preview-items-list" class="preview-items-list"></ul>
+
+          <div class="macro-edit-grid">
+            <div class="field-group">
+              <label for="preview-kcal" class="field-label">熱量 kcal</label>
+              <input id="preview-kcal" type="text" inputmode="numeric" class="text-input tabular-nums" />
+            </div>
+            <div class="field-group">
+              <label for="preview-pro" class="field-label">蛋白 g</label>
+              <input id="preview-pro" type="text" inputmode="decimal" class="text-input tabular-nums" />
+            </div>
+            <div class="field-group">
+              <label for="preview-carb" class="field-label">碳水 g</label>
+              <input id="preview-carb" type="text" inputmode="decimal" class="text-input tabular-nums" />
+            </div>
+            <div class="field-group">
+              <label for="preview-fat" class="field-label">脂肪 g</label>
+              <input id="preview-fat" type="text" inputmode="decimal" class="text-input tabular-nums" />
+            </div>
+          </div>
+
+          <div class="recalc-row">
+            <input id="ai-recalc-input" type="text" class="text-input" placeholder="輸入補充或糾正（例：飯只吃一半）" />
+            <button id="btn-ai-recalc" type="button" class="btn btn-outline">重新計算</button>
+          </div>
+
+          <div class="modal-actions">
+            <button id="btn-cancel-preview" type="button" class="btn btn-outline">取消</button>
+            <button id="btn-confirm-preview" type="button" class="btn btn-primary">確認加入</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 今日餐點明細 -->
+      <div class="card space-y-md">
+        <div class="card-header-row">
+          <div>
+            <h2 class="card-title">今日餐點明細</h2>
+            <p class="label-xs">點擊任一餐點可編輯或刪除</p>
+          </div>
+          <button id="btn-generate-card" type="button" class="btn btn-outline btn-sm">生成每日紀錄圖卡</button>
+        </div>
+
+        <div id="meal-list-container" class="space-y-md"></div>
+      </div>
+    </section>
+
+    <!-- ==================== 分頁二：常用食物庫 ==================== -->
+    <section id="tab-favorites" class="tab-panel hidden">
+      <div class="card space-y-md">
+        <div class="card-header-row">
+          <div>
+            <h2 class="card-title">常用食物庫</h2>
+            <p class="label-xs">自動彙整歷史餐點並支援自訂項目</p>
+          </div>
+          <button id="btn-open-fav-create" type="button" class="btn btn-primary btn-sm">+ 新增自訂</button>
+        </div>
+
+        <!-- 共用目標餐別與倍率切換器 -->
+        <div class="fav-toolbar">
+          <div class="field-group fav-toolbar-meal">
+            <label for="fav-target-category" class="field-label">寫入餐別</label>
+            <select id="fav-target-category" class="select-input">
+              <option value="__auto__">依項目原餐別</option>
+              <option value="早餐">早餐</option>
+              <option value="午餐">午餐</option>
+              <option value="晚餐">晚餐</option>
+              <option value="點心">點心</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <span class="field-label">份量倍率</span>
+            <div id="fav-multiplier-group" class="seg-group" role="group" aria-label="份量倍率">
+              <button type="button" data-mult="0.5" class="seg-btn tabular-nums">×0.5</button>
+              <button type="button" data-mult="1" class="seg-btn active tabular-nums">×1</button>
+              <button type="button" data-mult="1.5" class="seg-btn tabular-nums">×1.5</button>
+              <button type="button" data-mult="2" class="seg-btn tabular-nums">×2</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="search-row">
+          <input id="fav-search-input" type="text" class="text-input" placeholder="搜尋常用食物名稱..." />
+        </div>
+
+        <div id="fav-list-container" class="fav-list"></div>
+
+        <div id="fav-hidden-footer" class="fav-hidden-footer hidden">
+          <span id="fav-hidden-count" class="label-xs"></span>
+          <button id="btn-reset-hidden-favs" type="button" class="btn btn-outline btn-sm">重設隱藏項目</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 分頁三：三日趨勢藍圖 ==================== -->
+    <section id="tab-trend" class="tab-panel hidden">
+      <div class="card space-y-md">
+        <div class="card-header-row">
+          <div>
+            <h2 class="card-title">三日趨勢藍圖</h2>
+            <p id="trend-range-label" class="label-xs tabular-nums">區間：-- ～ --</p>
+          </div>
+          <span id="trend-active-days-badge" class="badge-tag tabular-nums">有效 0 天</span>
+        </div>
+
+        <div class="macro-grid">
+          <div class="macro-item">
+            <div class="label-muted">三日平均熱量</div>
+            <div class="macro-val tabular-nums"><span id="trend-avg-kcal">0</span> <span class="unit">kcal/日</span></div>
+          </div>
+          <div class="macro-item">
+            <div class="label-muted">三日平均蛋白</div>
+            <div class="macro-val tabular-nums"><span id="trend-avg-pro">0.0</span> <span class="unit">g/日</span></div>
+          </div>
+          <div class="macro-item">
+            <div class="label-muted">三日平均碳水</div>
+            <div class="macro-val tabular-nums"><span id="trend-avg-carb">0.0</span> <span class="unit">g/日</span></div>
+          </div>
+          <div class="macro-item">
+            <div class="label-muted">三日平均脂肪</div>
+            <div class="macro-val tabular-nums"><span id="trend-avg-fat">0.0</span> <span class="unit">g/日</span></div>
+          </div>
+        </div>
+
+        <div id="trend-deficit-grid" class="trend-deficit-grid">
+          <div id="trend-real-deficit-box" class="deficit-box">
+            <div class="label-muted">真實累積赤字</div>
+            <div id="trend-real-deficit-val" class="deficit-val tabular-nums">0 kcal</div>
+          </div>
+          <div class="deficit-box">
+            <div id="trend-limit-diff-label" class="label-muted">距離三日紅線差額</div>
+            <div id="trend-limit-diff-val" class="deficit-val tabular-nums">0 kcal</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card space-y-md">
+        <div>
+          <h3 class="card-title">熱量與蛋白質三日對照</h3>
+          <p class="label-xs">長條為攝取熱量、實線為蛋白質、虛線為當日紅線上限</p>
+        </div>
+        <div id="trend-chart-wrap" class="chart-wrap">
+          <canvas id="trendChart"></canvas>
+        </div>
+        <div id="trend-chart-fallback" class="empty-state hidden">目前無法載入圖表元件，請確認已連線並重新載入。</div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 底部三頁導覽列 -->
+  <nav class="bottom-nav" aria-label="主導覽列">
+    <button type="button" data-tab="tab-today" class="nav-btn active">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
+      <span>今日結算</span>
+    </button>
+    <button type="button" data-tab="tab-favorites" class="nav-btn">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path></svg>
+      <span>常用食物庫</span>
+    </button>
+    <button type="button" data-tab="tab-trend" class="nav-btn">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line></svg>
+      <span>三日趨勢</span>
+    </button>
+  </nav>
+
+  <!-- ==================== 彈窗：手動輸入／編輯餐點 ==================== -->
+  <div id="modal-meal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-meal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-meal-title" class="card-title">手動輸入餐點</h3>
+        <button type="button" class="btn-close-modal" data-close="modal-meal" aria-label="關閉">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <div class="modal-body space-y-md">
+        <div class="field-group">
+          <label for="meal-form-category" class="field-label">餐別</label>
+          <select id="meal-form-category" class="select-input">
+            <option value="早餐">早餐</option>
+            <option value="午餐">午餐</option>
+            <option value="晚餐">晚餐</option>
+            <option value="點心">點心</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="meal-form-name" class="field-label">餐點名稱</label>
+          <input id="meal-form-name" type="text" class="text-input" placeholder="例：無糖豆漿 400ml" />
+        </div>
+        <div class="macro-edit-grid">
+          <div class="field-group">
+            <label for="meal-form-kcal" class="field-label">熱量 kcal</label>
+            <input id="meal-form-kcal" type="text" inputmode="numeric" class="text-input tabular-nums" placeholder="0" />
+          </div>
+          <div class="field-group">
+            <label for="meal-form-pro" class="field-label">蛋白 g</label>
+            <input id="meal-form-pro" type="text" inputmode="decimal" class="text-input tabular-nums" placeholder="0" />
+          </div>
+          <div class="field-group">
+            <label for="meal-form-carb" class="field-label">碳水 g</label>
+            <input id="meal-form-carb" type="text" inputmode="decimal" class="text-input tabular-nums" placeholder="0" />
+          </div>
+          <div class="field-group">
+            <label for="meal-form-fat" class="field-label">脂肪 g</label>
+            <input id="meal-form-fat" type="text" inputmode="decimal" class="text-input tabular-nums" placeholder="0" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-delete-meal" type="button" class="btn btn-danger-outline hidden">刪除</button>
+        <div class="modal-footer-right">
+          <button type="button" class="btn btn-outline" data-close="modal-meal">取消</button>
+          <button id="btn-save-meal" type="button" class="btn btn-primary">儲存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 彈窗：新增／編輯自訂常用食物 ==================== -->
+  <div id="modal-fav" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-fav-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-fav-title" class="card-title">新增自訂常用食物</h3>
+        <button type="button" class="btn-close-modal" data-close="modal-fav" aria-label="關閉">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <div class="modal-body space-y-md">
+        <div class="field-group">
+          <label for="fav-form-category" class="field-label">預設餐別</label>
+          <select id="fav-form-category" class="select-input">
+            <option value="早餐">早餐</option>
+            <option value="午餐">午餐</option>
+            <option value="晚餐">晚餐</option>
+            <option value="點心">點心</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="fav-form-name" class="field-label">食物名稱（不可含尾端倍率標註）</label>
+          <input id="fav-form-name" type="text" class="text-input" placeholder="例：茶葉蛋一顆" />
+        </div>
+        <div class="macro-edit-grid">
+          <div class="field-group">
+            <label for="fav-form-kcal" class="field-label">熱量 kcal</label>
+            <input id="fav-form-kcal" type="text" inputmode="numeric" class="text-input tabular-nums" placeholder="0" />
+          </div>
+          <div class="field-group">
+            <label for="fav-form-pro" class="field-label">蛋白 g</label>
+            <input id="fav-form-pro" type="text" inputmode="decimal" class="text-input tabular-nums" placeholder="0" />
+          </div>
+          <div class="field-group">
+            <label for="fav-form-carb" class="field-label">碳水 g</label>
+            <input id="fav-form-carb" type="text" inputmode="decimal" class="text-input tabular-nums" placeholder="0" />
+          </div>
+          <div class="field-group">
+            <label for="fav-form-fat" class="field-label">脂肪 g</label>
+            <input id="fav-form-fat" type="text" inputmode="decimal" class="text-input tabular-nums" placeholder="0" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <div></div>
+        <div class="modal-footer-right">
+          <button type="button" class="btn btn-outline" data-close="modal-fav">取消</button>
+          <button id="btn-save-fav" type="button" class="btn btn-primary">儲存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 彈窗：每日紀錄圖卡預覽 ==================== -->
+  <div id="modal-card-preview" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-card-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-card-title" class="card-title">每日紀錄圖卡</h3>
+        <button type="button" class="btn-close-modal" data-close="modal-card-preview" aria-label="關閉">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <div class="modal-body space-y-md">
+        <p class="label-xs">可長按圖片選擇「儲存到照片」，或點擊下方按鈕分享／下載 PNG。</p>
+        <div class="card-preview-frame">
+          <img id="card-preview-img" src="" alt="每日熱量紀錄圖卡" class="card-preview-img" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <div></div>
+        <div class="modal-footer-right">
+          <button type="button" class="btn btn-outline" data-close="modal-card-preview">關閉</button>
+          <button id="btn-share-card" type="button" class="btn btn-primary">分享圖片</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 彈窗：設定與資料管理 ==================== -->
+  <div id="modal-settings" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-settings-title">
+    <div class="modal-card modal-card-lg">
+      <div class="modal-header">
+        <h3 id="modal-settings-title" class="card-title">目標設定與資料管理</h3>
+        <button type="button" class="btn-close-modal" data-close="modal-settings" aria-label="關閉">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <div class="modal-body space-y-lg">
+        <!-- 目標參數 -->
+        <div class="space-y-md">
+          <div class="card-header-row">
+            <span class="label-sm">啟用動態熱量紅線 (TDEE)</span>
+            <label class="switch">
+              <input id="set-use-dynamic" type="checkbox" />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+          <div class="settings-grid">
+            <div class="field-group">
+              <label for="set-bmr" class="field-label">基礎代謝 BMR (≥800)</label>
+              <input id="set-bmr" type="text" inputmode="numeric" class="text-input tabular-nums" />
+            </div>
+            <div class="field-group">
+              <label for="set-deficit" class="field-label">每日目標赤字 (≥0)</label>
+              <input id="set-deficit" type="text" inputmode="numeric" class="text-input tabular-nums" />
+            </div>
+            <div class="field-group">
+              <label for="set-cal-min" class="field-label">固定熱量下限 (≥700)</label>
+              <input id="set-cal-min" type="text" inputmode="numeric" class="text-input tabular-nums" />
+            </div>
+            <div class="field-group">
+              <label for="set-cal-max" class="field-label">固定熱量上限</label>
+              <input id="set-cal-max" type="text" inputmode="numeric" class="text-input tabular-nums" />
+            </div>
+            <div class="field-group">
+              <label for="set-pro-min" class="field-label">蛋白質下限 g (≥1)</label>
+              <input id="set-pro-min" type="text" inputmode="numeric" class="text-input tabular-nums" />
+            </div>
+            <div class="field-group">
+              <label for="set-pro-max" class="field-label">蛋白質上限 g</label>
+              <input id="set-pro-max" type="text" inputmode="numeric" class="text-input tabular-nums" />
+            </div>
+            <div class="field-group">
+              <label for="set-carb-target" class="field-label">碳水上限 g (≥1)</label>
+              <input id="set-carb-target" type="text" inputmode="numeric" class="text-input tabular-nums" />
+            </div>
+            <div class="field-group">
+              <label for="set-fat-target" class="field-label">脂肪上限 g (≥1)</label>
+              <input id="set-fat-target" type="text" inputmode="numeric" class="text-input tabular-nums" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Gemini API Key -->
+        <div class="divider"></div>
+        <div class="space-y-sm">
+          <div class="field-group">
+            <label for="set-api-key" class="field-label">Gemini API Key（僅存於本機，不納入 JSON 匯出）</label>
+            <input id="set-api-key" type="password" autocomplete="off" class="text-input" placeholder="選填：貼上 Gemini API Key 以啟用 AI 拍照分析" />
+          </div>
+        </div>
+
+        <!-- 資料匯出／匯入／清空 -->
+        <div class="divider"></div>
+        <div class="space-y-md">
+          <div class="label-sm">資料備份與還原</div>
+          <div class="btn-row-wrap">
+            <button id="btn-export-file" type="button" class="btn btn-outline btn-sm">下載／分享 JSON</button>
+            <button id="btn-copy-json" type="button" class="btn btn-outline btn-sm">複製 JSON 到剪貼簿</button>
+          </div>
+          <div id="export-fallback-wrap" class="space-y-sm hidden">
+            <label for="export-fallback-text" class="label-xs">請全選複製下方備份 JSON：</label>
+            <textarea id="export-fallback-text" rows="4" readonly class="textarea-input tabular-nums"></textarea>
+          </div>
+
+          <div class="divider-subtle"></div>
+          <div class="space-y-sm">
+            <input id="import-file-input" type="file" accept=".json,application/json" class="hidden" />
+            <label for="import-file-input" class="btn btn-outline btn-sm cursor-pointer">上傳 JSON 檔案還原</label>
+            <textarea id="import-json-text" rows="3" class="textarea-input" placeholder="或直接貼上備份 JSON 文字..."></textarea>
+            <button id="btn-import-text" type="button" class="btn btn-outline btn-sm">從貼上文字匯入</button>
+          </div>
+
+          <div class="divider-subtle"></div>
+          <div class="danger-zone">
+            <div class="label-xs">清空所有飲食紀錄與運動大卡（目標設定、常用食物庫與 API Key 會保留）</div>
+            <button id="btn-request-clear-all" type="button" class="btn btn-danger-outline btn-sm">一鍵清空飲食與運動紀錄</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <div></div>
+        <div class="modal-footer-right">
+          <button type="button" class="btn btn-outline" data-close="modal-settings">取消</button>
+          <button id="btn-save-settings" type="button" class="btn btn-primary">儲存設定</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 雙層頂部二次確認彈窗 (z-index 較高) ==================== -->
+  <div id="modal-confirm" class="modal-backdrop modal-backdrop-top hidden" role="dialog" aria-modal="true" aria-labelledby="modal-confirm-title">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <h3 id="modal-confirm-title" class="card-title">確認操作</h3>
+      </div>
+      <div class="modal-body">
+        <p id="modal-confirm-msg" class="confirm-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <div></div>
+        <div class="modal-footer-right">
+          <button id="btn-confirm-cancel" type="button" class="btn btn-outline">取消</button>
+          <button id="btn-confirm-ok" type="button" class="btn btn-danger-outline">確認</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast 通知容器 (固定底部導覽列上方，不阻擋點擊) -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+</body>
+</html>

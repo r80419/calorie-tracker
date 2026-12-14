@@ -1,0 +1,22 @@
+{
+  "name": "每日熱量決策",
+  "short_name": "熱量決策",
+  "description": "極簡留白風格的每日熱量紀錄、動態 TDEE 與三日趨勢追蹤 PWA",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F8F9FA",
+  "theme_color": "#F8F9FA",
+  "icons": [
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
