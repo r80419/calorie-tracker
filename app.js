@@ -8,6 +8,8 @@
   const GH_LAST_SYNC_STORAGE = 'calorie_tracker_v1_last_sync';
   const GIST_FILENAME = 'calorie_tracker_sync.json';
   const CORRUPT_BACKUP_KEY = 'calorie_tracker_v1_corrupt_backup';
+  const IDB_NAME = 'calorie_tracker_photos_v1';
+  const IDB_STORE = 'photos';
   const CATEGORIES = ['早餐', '午餐', '晚餐', '點心'];
   const PLACEHOLDER_NAMES = new Set(['早餐', '午餐', '晚餐', '點心', '點心／跑後']);
   const MULT_SUFFIX_RE = /\s*\(×(0\.5|1\.5|2)\)$/;
@@ -30,8 +32,24 @@
   let previewPhotoDataUrl = '';
   let previewItems = [];
   let isAiBusy = false;
+  let isAiConfirmSaving = false;
   let aiAbortController = null;
   let aiAbortReason = '';
+
+  // 照片 IndexedDB 與明細 / 彈窗狀態
+  let photoDbPromise = null;
+  let mealThumbUrls = [];
+  let mealRenderToken = 0;
+  let modalPhotoToken = 0;
+  let photoAction = 'keep'; // 'keep' | 'replace' | 'remove'
+  let pendingModalBlob = null;
+  let modalPreviewUrl = '';
+  let isMealSaving = false;
+
+  // 每日進食評語 AI 狀態
+  let isNoteAiBusy = false;
+  let noteAiAbortController = null;
+  let noteAiAbortReason = '';
 
   // Chart / Card / Modal 暫存
   let trendChartInstance = null;
@@ -180,6 +198,140 @@
     }
   }
 
+  // -------------------- IndexedDB 照片儲存（含重連與降級） --------------------
+  function openPhotoDB() {
+    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    if (photoDbPromise) return photoDbPromise;
+    photoDbPromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE, { keyPath: 'mealId' });
+          }
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onclose = () => { photoDbPromise = null; };
+          db.onversionchange = () => {
+            try { db.close(); } catch {}
+            photoDbPromise = null;
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          photoDbPromise = null;
+          resolve(null);
+        };
+        req.onblocked = () => {
+          photoDbPromise = null;
+          resolve(null);
+        };
+      } catch {
+        photoDbPromise = null;
+        resolve(null);
+      }
+    });
+    return photoDbPromise;
+  }
+
+  async function runPhotoTx(mode, executor, retried = false) {
+    const db = await openPhotoDB();
+    if (!db) return { ok: false, result: null };
+    try {
+      return await new Promise((resolve) => {
+        let tx;
+        try {
+          tx = db.transaction(IDB_STORE, mode);
+        } catch (err) {
+          resolve({ ok: false, invalidState: err && err.name === 'InvalidStateError', result: null });
+          return;
+        }
+        let txResult = null;
+        tx.oncomplete = () => resolve({ ok: true, result: txResult });
+        tx.onabort = () => resolve({ ok: false, result: null });
+        tx.onerror = () => resolve({ ok: false, result: null });
+        try {
+          executor(tx.objectStore(IDB_STORE), (v) => { txResult = v; });
+        } catch {
+          resolve({ ok: false, result: null });
+        }
+      }).then((res) => {
+        if (!res.ok && res.invalidState && !retried) {
+          photoDbPromise = null;
+          return runPhotoTx(mode, executor, true);
+        }
+        return res;
+      });
+    } catch {
+      photoDbPromise = null;
+      return { ok: false, result: null };
+    }
+  }
+
+  function idbPutPhoto(mealId, blob) {
+    return runPhotoTx('readwrite', (store) => {
+      store.put({ mealId, blob, updatedAt: Date.now() });
+    });
+  }
+
+  async function idbGetPhoto(mealId) {
+    const res = await runPhotoTx('readonly', (store, setResult) => {
+      const req = store.get(mealId);
+      req.onsuccess = () => setResult(req.result ? req.result.blob : null);
+    });
+    return res.ok ? res.result : null;
+  }
+
+  async function idbGetManyPhotos(mealIds) {
+    const map = new Map();
+    if (!mealIds.length) return map;
+    const res = await runPhotoTx('readonly', (store, setResult) => {
+      const localMap = new Map();
+      for (const id of mealIds) {
+        const req = store.get(id);
+        req.onsuccess = () => {
+          if (req.result && req.result.blob) localMap.set(id, req.result.blob);
+        };
+      }
+      setResult(localMap);
+    });
+    return res.ok && res.result ? res.result : map;
+  }
+
+  function idbDeletePhoto(mealId) {
+    return runPhotoTx('readwrite', (store) => {
+      store.delete(mealId);
+    });
+  }
+
+  function idbClearAllPhotos() {
+    return runPhotoTx('readwrite', (store) => {
+      store.clear();
+    });
+  }
+
+  async function cleanupOrphanPhotos() {
+    if (isReadOnlyMode || isStorageBlocked) return;
+    const validIds = new Set();
+    for (const list of Object.values(appState.recordsByDate || {})) {
+      for (const item of list) {
+        if (item && item.hasPhoto === true && item.id) validIds.add(item.id);
+      }
+    }
+    const keysRes = await runPhotoTx('readonly', (store, setResult) => {
+      const req = store.getAllKeys();
+      req.onsuccess = () => setResult(req.result || []);
+    });
+    if (!keysRes.ok || !Array.isArray(keysRes.result)) return;
+    const orphans = keysRes.result.filter((k) => !validIds.has(k));
+    if (orphans.length === 0) return;
+    await runPhotoTx('readwrite', (store) => {
+      for (const k of orphans) store.delete(k);
+    });
+  }
+
   function getApiKey() {
     const res = safeGetItem(API_KEY_STORAGE);
     if (!res.ok || !res.value) return '';
@@ -210,7 +362,8 @@
       recordsByDate: {},
       favorites: [],
       hiddenFavorites: [],
-      deletedIds: {}
+      deletedIds: {},
+      notesByDate: {}
     };
   }
 
@@ -297,6 +450,7 @@
           pro: parseField(item.pro, false),
           carb: parseField(item.carb, false),
           fat: parseField(item.fat, false),
+          hasPhoto: item.hasPhoto === true,
           updatedAt: parseStrictNonNeg(item.updatedAt) ?? 0
         });
       }
@@ -382,6 +536,19 @@
       }
     }
 
+    const cleanNotesByDate = {};
+    if (isPlainObject(raw.notesByDate)) {
+      for (const [dateKey, noteObj] of Object.entries(raw.notesByDate)) {
+        if (!isValidDateISO(dateKey) || !isPlainObject(noteObj)) continue;
+        if (typeof noteObj.text !== 'string') continue;
+        const ts = parseStrictNonNeg(noteObj.updatedAt);
+        cleanNotesByDate[dateKey] = {
+          text: noteObj.text,
+          updatedAt: ts === null ? 0 : roundInt(ts)
+        };
+      }
+    }
+
     return {
       ok: true,
       state: {
@@ -392,7 +559,8 @@
         recordsByDate: cleanRecordsByDate,
         favorites,
         hiddenFavorites,
-        deletedIds: cleanDeletedIds
+        deletedIds: cleanDeletedIds,
+        notesByDate: cleanNotesByDate
       },
       meta: { skippedBadDays, skippedBadItems, excludedCardio, fixedNutrientFields, favFormatWarn }
     };
@@ -453,6 +621,10 @@
       showToast('目前為唯讀保護模式，請先匯入還原或確認重置', 'error');
       return false;
     }
+    if (isStorageBlocked) {
+      showToast('目前無法儲存資料（瀏覽器限制本機儲存空間）', 'error');
+      return false;
+    }
     return true;
   }
 
@@ -472,7 +644,11 @@
         calMin,
         calMax,
         bmr: g.bmr,
-        deficit: g.deficit
+        deficit: g.deficit,
+        proMin: g.proMin,
+        proMax: g.proMax,
+        carbTarget: g.carbTarget,
+        fatTarget: g.fatTarget
       };
     }
     return {
@@ -483,7 +659,11 @@
       calMin: g.calMin,
       calMax: g.calMax,
       bmr: g.bmr,
-      deficit: g.deficit
+      deficit: g.deficit,
+      proMin: g.proMin,
+      proMax: g.proMax,
+      carbTarget: g.carbTarget,
+      fatTarget: g.fatTarget
     };
   }
 
@@ -612,8 +792,9 @@
     // AI 預覽日期標籤
     document.getElementById('ai-preview-date-label').textContent = `寫入日期：${selectedDate}`;
 
-    // 今日餐點明細
+    // 今日餐點明細與進食總結摘要
     renderMealList();
+    renderNoteRuleSummary();
   }
 
   function syncActiveInputFromState() {
@@ -630,19 +811,15 @@
     document.getElementById('active-draft-hint').classList.toggle('hidden', !isDirty);
   }
 
-  function renderMealList() {
-    const container = document.getElementById('meal-list-container');
-    container.textContent = '';
-    const records = appState.recordsByDate[selectedDate] || [];
-
-    if (records.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'empty-state';
-      empty.textContent = '本日尚無飲食紀錄，可點擊上方日期切換查看過往紀錄，或由記帳入口新增第一餐。';
-      container.appendChild(empty);
-      return;
+  function revokeMealThumbUrls(urls = mealThumbUrls) {
+    for (const u of urls) {
+      try { URL.revokeObjectURL(u); } catch {}
     }
+    if (urls === mealThumbUrls) mealThumbUrls = [];
+  }
 
+  function buildMealGroupsFragment(records, rowDate, photoUrlMap) {
+    const frag = document.createDocumentFragment();
     for (const cat of CATEGORIES) {
       const items = records.filter((r) => r.category === cat);
       if (items.length === 0) continue;
@@ -667,7 +844,16 @@
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'meal-row';
-        btn.addEventListener('click', () => openMealModal(selectedDate, item));
+        btn.addEventListener('click', () => openMealModal(rowDate, item));
+
+        const thumbUrl = photoUrlMap ? photoUrlMap.get(item.id) : '';
+        if (thumbUrl) {
+          const img = document.createElement('img');
+          img.src = thumbUrl;
+          img.alt = item.name;
+          img.className = 'meal-row-thumb';
+          btn.appendChild(img);
+        }
 
         const main = document.createElement('div');
         main.className = 'meal-row-main';
@@ -691,8 +877,56 @@
       }
 
       group.append(head, listEl);
-      container.appendChild(group);
+      frag.appendChild(group);
     }
+    return frag;
+  }
+
+  function renderMealList() {
+    const token = ++mealRenderToken;
+    const container = document.getElementById('meal-list-container');
+    const rowDate = selectedDate;
+    const records = (appState.recordsByDate[rowDate] || []).map((r) => ({ ...r }));
+
+    if (records.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state';
+      empty.textContent = '本日尚無飲食紀錄，可點擊上方日期切換查看過往紀錄，或由記帳入口新增第一餐。';
+      container.replaceChildren(empty);
+      revokeMealThumbUrls();
+      return;
+    }
+
+    const photoIds = records.filter((r) => r.hasPhoto === true).map((r) => r.id);
+    if (photoIds.length === 0) {
+      const frag = buildMealGroupsFragment(records, rowDate, null);
+      container.replaceChildren(frag);
+      revokeMealThumbUrls();
+      return;
+    }
+
+    idbGetManyPhotos(photoIds).then((blobMap) => {
+      const newUrls = [];
+      const urlMap = new Map();
+      for (const [id, blob] of blobMap.entries()) {
+        const url = URL.createObjectURL(blob);
+        newUrls.push(url);
+        urlMap.set(id, url);
+      }
+      if (token !== mealRenderToken) {
+        revokeMealThumbUrls(newUrls);
+        return;
+      }
+      const frag = buildMealGroupsFragment(records, rowDate, urlMap);
+      container.replaceChildren(frag);
+      revokeMealThumbUrls();
+      mealThumbUrls = newUrls;
+    }).catch(() => {
+      if (token !== mealRenderToken) return;
+      const frag = buildMealGroupsFragment(records, rowDate, null);
+      container.replaceChildren(frag);
+      revokeMealThumbUrls();
+    });
   }
 
   // -------------------- 頁面渲染：分頁二 常用食物庫 --------------------
@@ -862,6 +1096,7 @@
       pro: round1(item.pro * favMultiplier),
       carb: round1(item.carb * favMultiplier),
       fat: round1(item.fat * favMultiplier),
+      hasPhoto: false,
       updatedAt: Date.now()
     };
     if (!appState.recordsByDate[selectedDate]) appState.recordsByDate[selectedDate] = [];
@@ -1065,6 +1300,7 @@
     if (activeTab === 'tab-favorites') renderFavoritesTab();
     if (activeTab === 'tab-trend') renderTrendTab();
     updateAiAvailabilityUI();
+    updateNoteAiAvailabilityUI();
   }
 
   // -------------------- 彈窗控制與雙層確認 --------------------
@@ -1080,6 +1316,12 @@
       currentCardFile = null;
       document.getElementById('card-preview-img').src = '';
     }
+    if (id === 'modal-meal') {
+      modalPhotoToken++;
+      clearModalPhotoPreview();
+      pendingModalBlob = null;
+      photoAction = 'keep';
+    }
   }
 
   function askConfirm(message, title = '確認操作') {
@@ -1092,8 +1334,37 @@
   }
 
   // -------------------- 餐點新增／編輯彈窗 --------------------
+  function clearModalPhotoPreview() {
+    if (modalPreviewUrl) {
+      try { URL.revokeObjectURL(modalPreviewUrl); } catch {}
+      modalPreviewUrl = '';
+    }
+    document.getElementById('meal-photo-preview-img').src = '';
+    document.getElementById('meal-photo-preview-wrap').classList.add('hidden');
+    document.getElementById('meal-photo-remote-hint').classList.add('hidden');
+    document.getElementById('btn-meal-remove-photo').classList.add('hidden');
+  }
+
+  function setMealModalBusy(busy) {
+    isMealSaving = busy;
+    document.getElementById('btn-save-meal').disabled = busy;
+    document.getElementById('btn-save-meal').textContent = busy ? '儲存中...' : '儲存';
+    document.getElementById('btn-cancel-meal').disabled = busy;
+    document.getElementById('btn-close-meal-modal').disabled = busy;
+    document.getElementById('btn-delete-meal').disabled = busy;
+    document.getElementById('btn-meal-remove-photo').disabled = busy;
+    document.getElementById('meal-photo-input').disabled = busy;
+    document.getElementById('lbl-meal-photo').classList.toggle('is-disabled', busy);
+  }
+
   function openMealModal(dateISO, item = null) {
-    editingMealCtx = item ? { dateISO, id: item.id } : null;
+    const token = ++modalPhotoToken;
+    clearModalPhotoPreview();
+    pendingModalBlob = null;
+    photoAction = 'keep';
+    setMealModalBusy(false);
+
+    editingMealCtx = item ? { dateISO, id: item.id, hasPhoto: item.hasPhoto === true } : null;
     document.getElementById('modal-meal-title').textContent = item ? '編輯餐點紀錄' : '手動輸入餐點';
     document.getElementById('meal-form-category').value = item ? item.category : document.getElementById('ai-meal-category').value;
     document.getElementById('meal-form-name').value = item ? item.name : '';
@@ -1103,10 +1374,25 @@
     document.getElementById('meal-form-fat').value = item ? String(item.fat) : '';
     document.getElementById('btn-delete-meal').classList.toggle('hidden', !item);
     openModal('modal-meal');
+
+    if (item && item.hasPhoto === true) {
+      idbGetPhoto(item.id).then((blob) => {
+        if (token !== modalPhotoToken) return;
+        if (blob) {
+          modalPreviewUrl = URL.createObjectURL(blob);
+          document.getElementById('meal-photo-preview-img').src = modalPreviewUrl;
+          document.getElementById('meal-photo-preview-wrap').classList.remove('hidden');
+          document.getElementById('btn-meal-remove-photo').classList.remove('hidden');
+        } else {
+          document.getElementById('meal-photo-remote-hint').classList.remove('hidden');
+          document.getElementById('btn-meal-remove-photo').classList.remove('hidden');
+        }
+      });
+    }
   }
 
-  function saveMealModal() {
-    if (!ensureWritable()) return;
+  async function saveMealModal() {
+    if (isMealSaving || !ensureWritable()) return;
     const name = document.getElementById('meal-form-name').value.trim();
     if (!name) {
       showToast('請輸入餐點名稱', 'error');
@@ -1122,49 +1408,103 @@
       return;
     }
 
+    const origHasPhoto = editingMealCtx ? editingMealCtx.hasPhoto : false;
+    let nextHasPhoto = origHasPhoto;
+    if (photoAction === 'replace' && pendingModalBlob) nextHasPhoto = true;
+    else if (photoAction === 'remove') nextHasPhoto = false;
+
+    const mealId = editingMealCtx ? editingMealCtx.id : generateUUID();
+    const targetDate = editingMealCtx ? editingMealCtx.dateISO : selectedDate;
     const entry = {
-      id: editingMealCtx ? editingMealCtx.id : generateUUID(),
+      id: mealId,
       name,
       category: cat === '__cardio__' ? '點心' : cat,
       kcal: kcalP.value,
       pro: proP.value,
       carb: carbP.value,
       fat: fatP.value,
+      hasPhoto: nextHasPhoto,
       updatedAt: Date.now()
     };
 
-    const targetDate = editingMealCtx ? editingMealCtx.dateISO : selectedDate;
-    if (!appState.recordsByDate[targetDate]) appState.recordsByDate[targetDate] = [];
-    if (editingMealCtx) {
-      const idx = appState.recordsByDate[targetDate].findIndex((r) => r.id === editingMealCtx.id);
-      if (idx >= 0) appState.recordsByDate[targetDate][idx] = entry;
-      else appState.recordsByDate[targetDate].push(entry);
-    } else {
-      appState.recordsByDate[targetDate].push(entry);
-    }
+    const prevListSnapshot = appState.recordsByDate[targetDate]
+      ? appState.recordsByDate[targetDate].map((r) => ({ ...r }))
+      : null;
 
-    if (persistState()) {
+    setMealModalBusy(true);
+    try {
+      if (!appState.recordsByDate[targetDate]) appState.recordsByDate[targetDate] = [];
+      if (editingMealCtx) {
+        const idx = appState.recordsByDate[targetDate].findIndex((r) => r.id === mealId);
+        if (idx >= 0) appState.recordsByDate[targetDate][idx] = entry;
+        else appState.recordsByDate[targetDate].push(entry);
+      } else {
+        appState.recordsByDate[targetDate].push(entry);
+      }
+
+      if (!persistState()) {
+        if (prevListSnapshot) appState.recordsByDate[targetDate] = prevListSnapshot;
+        else delete appState.recordsByDate[targetDate];
+        return;
+      }
+
+      let photoWriteFailed = false;
+      if (photoAction === 'replace' && pendingModalBlob) {
+        const putRes = await idbPutPhoto(mealId, pendingModalBlob);
+        if (!putRes.ok) {
+          photoWriteFailed = true;
+          entry.hasPhoto = origHasPhoto;
+          persistState();
+        }
+      } else if (photoAction === 'remove') {
+        await idbDeletePhoto(mealId);
+      }
+
+      const wasEdit = Boolean(editingMealCtx);
       closeModal('modal-meal');
-      showToast(editingMealCtx ? '已更新餐點紀錄' : '已新增餐點紀錄');
+      if (photoWriteFailed) {
+        showToast('已儲存餐點文字，但無法儲存照片至本機資料庫', 'error');
+      } else {
+        showToast(wasEdit ? '已更新餐點紀錄' : '已新增餐點紀錄');
+      }
       renderAll();
+    } finally {
+      setMealModalBusy(false);
     }
   }
 
   async function deleteMealFromModal() {
-    if (!ensureWritable() || !editingMealCtx) return;
+    if (isMealSaving || !ensureWritable() || !editingMealCtx) return;
     const yes = await askConfirm('確定要刪除這筆餐點紀錄嗎？', '刪除餐點');
     if (!yes) return;
     const { dateISO, id } = editingMealCtx;
-    const list = (appState.recordsByDate[dateISO] || []).filter((r) => r.id !== id);
-    if (list.length > 0) appState.recordsByDate[dateISO] = list;
-    else delete appState.recordsByDate[dateISO];
-    if (!appState.deletedIds) appState.deletedIds = {};
-    appState.deletedIds[id] = Date.now();
+    const prevListSnapshot = appState.recordsByDate[dateISO]
+      ? appState.recordsByDate[dateISO].map((r) => ({ ...r }))
+      : null;
+    const prevDeletedTs = appState.deletedIds ? appState.deletedIds[id] : undefined;
 
-    if (persistState()) {
+    setMealModalBusy(true);
+    try {
+      const list = (appState.recordsByDate[dateISO] || []).filter((r) => r.id !== id);
+      if (list.length > 0) appState.recordsByDate[dateISO] = list;
+      else delete appState.recordsByDate[dateISO];
+      if (!appState.deletedIds) appState.deletedIds = {};
+      appState.deletedIds[id] = Date.now();
+
+      if (!persistState()) {
+        if (prevListSnapshot) appState.recordsByDate[dateISO] = prevListSnapshot;
+        else delete appState.recordsByDate[dateISO];
+        if (prevDeletedTs === undefined) delete appState.deletedIds[id];
+        else appState.deletedIds[id] = prevDeletedTs;
+        return;
+      }
+
+      await idbDeletePhoto(id);
       closeModal('modal-meal');
       showToast('已刪除餐點紀錄');
       renderAll();
+    } finally {
+      setMealModalBusy(false);
     }
   }
 
@@ -1314,10 +1654,13 @@
             }
           }
           const canvas = document.createElement('canvas');
-          canvas.width = w;
-          canvas.height = h;
+          canvas.width = Math.max(1, w);
+          canvas.height = Math.max(1, h);
           const ctx = canvas.getContext('2d');
-          ctx.drawImage(img, 0, 0, w, h);
+          if (!ctx) throw new Error('Canvas 2D unavailable');
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
           const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
           canvas.width = 0;
           canvas.height = 0;
@@ -1334,8 +1677,65 @@
     });
   }
 
+  function compressImageToPhotoBlob(input) {
+    return new Promise((resolve, reject) => {
+      const isString = typeof input === 'string';
+      const objUrl = isString ? '' : URL.createObjectURL(input);
+      const img = new Image();
+      img.onload = () => {
+        if (objUrl) URL.revokeObjectURL(objUrl);
+        try {
+          const maxSide = 640;
+          let w = img.naturalWidth || img.width;
+          let h = img.naturalHeight || img.height;
+          if (!w || !h) {
+            reject(new Error('Invalid image dimensions'));
+            return;
+          }
+          if (w > maxSide || h > maxSide) {
+            if (w >= h) {
+              h = Math.round((h * maxSide) / w);
+              w = maxSide;
+            } else {
+              w = Math.round((w * maxSide) / h);
+              h = maxSide;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, w);
+          canvas.height = Math.max(1, h);
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            reject(new Error('Canvas 2D unavailable'));
+            return;
+          }
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          canvas.toBlob((blob) => {
+            canvas.width = 0;
+            canvas.height = 0;
+            if (!blob) {
+              reject(new Error('toBlob failed'));
+              return;
+            }
+            resolve(blob);
+          }, 'image/jpeg', 0.7);
+        } catch (err) {
+          reject(err);
+        }
+      };
+      img.onerror = () => {
+        if (objUrl) URL.revokeObjectURL(objUrl);
+        reject(new Error('Image decode failed'));
+      };
+      img.src = isString ? input : objUrl;
+    });
+  }
+
   function clearSelectedPhoto() {
     pendingPhotoDataUrl = '';
+    previewPhotoDataUrl = '';
     document.getElementById('ai-photo-preview-img').src = '';
     document.getElementById('ai-photo-preview-wrap').classList.add('hidden');
   }
@@ -1524,8 +1924,31 @@
     }
   }
 
-  function confirmAiPreview() {
-    if (!ensureWritable()) return;
+  function setAiConfirmSaving(saving) {
+    isAiConfirmSaving = saving;
+    document.getElementById('btn-confirm-preview').disabled = saving;
+    document.getElementById('btn-confirm-preview').textContent = saving ? '儲存中...' : '確認加入';
+    document.getElementById('btn-cancel-preview').disabled = saving;
+    document.getElementById('btn-remove-photo').disabled = saving;
+    document.getElementById('btn-ai-analyze').disabled = saving;
+    document.getElementById('btn-ai-recalc').disabled = saving;
+    document.getElementById('ai-photo-input').disabled = saving;
+    document.getElementById('lbl-photo-input').classList.toggle('is-disabled', saving);
+    document.getElementById('preview-title').disabled = saving;
+    document.getElementById('preview-category').disabled = saving;
+    document.getElementById('preview-kcal').disabled = saving;
+    document.getElementById('preview-pro').disabled = saving;
+    document.getElementById('preview-carb').disabled = saving;
+    document.getElementById('preview-fat').disabled = saving;
+    document.getElementById('btn-prev-day').disabled = saving;
+    document.getElementById('btn-next-day').disabled = saving;
+    document.getElementById('date-picker').disabled = saving;
+    if (!saving) updateAiAvailabilityUI();
+  }
+
+  async function confirmAiPreview() {
+    if (isAiBusy || isAiConfirmSaving || !ensureWritable()) return;
+    const targetDate = selectedDate;
     const name = document.getElementById('preview-title').value.trim();
     if (!name) {
       showToast('請輸入餐點名稱', 'error');
@@ -1541,28 +1964,67 @@
     }
 
     const cat = normalizeCategory(document.getElementById('preview-category').value);
+    const photoSrc = previewPhotoDataUrl;
+    const mealId = generateUUID();
     const entry = {
-      id: generateUUID(),
+      id: mealId,
       name,
       category: cat === '__cardio__' ? '點心' : cat,
       kcal: kcalP.value,
       pro: proP.value,
       carb: carbP.value,
       fat: fatP.value,
+      hasPhoto: Boolean(photoSrc),
       updatedAt: Date.now()
     };
 
-    if (!appState.recordsByDate[selectedDate]) appState.recordsByDate[selectedDate] = [];
-    appState.recordsByDate[selectedDate].push(entry);
+    const prevListSnapshot = appState.recordsByDate[targetDate]
+      ? appState.recordsByDate[targetDate].map((r) => ({ ...r }))
+      : null;
 
-    if (persistState()) {
+    setAiConfirmSaving(true);
+    try {
+      let compressedBlob = null;
+      let photoFailed = false;
+      if (photoSrc) {
+        try {
+          compressedBlob = await compressImageToPhotoBlob(photoSrc);
+        } catch {
+          photoFailed = true;
+          entry.hasPhoto = false;
+        }
+      }
+
+      if (!appState.recordsByDate[targetDate]) appState.recordsByDate[targetDate] = [];
+      appState.recordsByDate[targetDate].push(entry);
+
+      if (!persistState()) {
+        if (prevListSnapshot) appState.recordsByDate[targetDate] = prevListSnapshot;
+        else delete appState.recordsByDate[targetDate];
+        return;
+      }
+
+      if (compressedBlob) {
+        const putRes = await idbPutPhoto(mealId, compressedBlob);
+        if (!putRes.ok) {
+          photoFailed = true;
+          entry.hasPhoto = false;
+          persistState();
+        }
+      }
+
       document.getElementById('ai-text-input').value = '';
       clearSelectedPhoto();
-      previewPhotoDataUrl = '';
       previewItems = [];
       document.getElementById('ai-preview-card').classList.add('hidden');
-      showToast('已加入今日紀錄');
+      if (photoFailed) {
+        showToast('已儲存餐點文字，但無法儲存照片至本機資料庫', 'error');
+      } else {
+        showToast('已加入今日紀錄');
+      }
       renderAll();
+    } finally {
+      setAiConfirmSaving(false);
     }
   }
 
@@ -1909,8 +2371,276 @@
       recordsByDate: appState.recordsByDate,
       favorites: appState.favorites,
       hiddenFavorites: appState.hiddenFavorites,
-      deletedIds: appState.deletedIds || {}
+      deletedIds: appState.deletedIds || {},
+      notesByDate: appState.notesByDate || {}
     }, null, 2);
+  }
+
+  // -------------------- 每日進食總結評語 --------------------
+  function renderNoteRuleSummary() {
+    const el = document.getElementById('note-rule-summary');
+    const totals = calcDayTotals(selectedDate);
+    if (totals.count === 0) {
+      el.textContent = '今日尚未記錄餐點。';
+      return;
+    }
+    const eff = getEffectiveGoals(selectedDate);
+    const diff = eff.calMax - totals.kcal;
+    const parts = [];
+
+    if (diff < 0) {
+      parts.push(`熱量已超出紅線 ${formatInt(Math.abs(diff))} kcal`);
+    } else if (diff <= 150) {
+      parts.push(`熱量接近紅線（剩餘 ${formatInt(diff)} kcal）`);
+    } else {
+      parts.push(`熱量控制中（尚餘 ${formatInt(diff)} kcal）`);
+    }
+
+    if (totals.pro < eff.proMin) {
+      const gap = round1(eff.proMin - totals.pro);
+      parts.push(`蛋白質尚差 ${format1(gap)} g 達標`);
+    } else {
+      parts.push('蛋白質已達標');
+    }
+
+    if (totals.carb > eff.carbTarget || totals.fat > eff.fatTarget) {
+      parts.push('碳水／脂肪超出上限');
+    }
+
+    el.textContent = `${parts.join('；')}。`;
+  }
+
+  function syncNoteInputFromState() {
+    const area = document.getElementById('note-textarea');
+    const saved = appState.notesByDate && appState.notesByDate[selectedDate]
+      ? appState.notesByDate[selectedDate].text
+      : '';
+    area.value = saved;
+    document.getElementById('note-draft-hint').classList.add('hidden');
+  }
+
+  function updateNoteDraftHint() {
+    const saved = appState.notesByDate && appState.notesByDate[selectedDate]
+      ? appState.notesByDate[selectedDate].text.trim()
+      : '';
+    const current = document.getElementById('note-textarea').value.trim();
+    document.getElementById('note-draft-hint').classList.toggle('hidden', current === saved);
+  }
+
+  function setNoteAiBusy(busy) {
+    isNoteAiBusy = busy;
+    document.getElementById('note-textarea').disabled = busy;
+    document.getElementById('btn-save-note').disabled = busy;
+    document.getElementById('btn-ai-daily-note').disabled = busy;
+    document.getElementById('btn-ai-daily-note').textContent = busy ? '生成中...' : 'AI 生成今日評語';
+    if (!busy) updateNoteAiAvailabilityUI();
+  }
+
+  function updateNoteAiAvailabilityUI() {
+    const btn = document.getElementById('btn-ai-daily-note');
+    const hint = document.getElementById('note-ai-hint');
+    if (isNoteAiBusy) {
+      btn.disabled = true;
+      btn.textContent = '生成中...';
+      hint.classList.add('hidden');
+      return;
+    }
+    btn.textContent = 'AI 生成今日評語';
+    const records = appState.recordsByDate[selectedDate] || [];
+    if (records.length === 0) {
+      btn.disabled = true;
+      hint.textContent = '請先記錄至少一筆餐點，再生成今日進食評語。';
+      hint.classList.remove('hidden');
+      return;
+    }
+    if (navigator.onLine === false) {
+      btn.disabled = true;
+      hint.textContent = '目前為離線狀態，仍可手寫並儲存今日評語。';
+      hint.classList.remove('hidden');
+      return;
+    }
+    if (!getApiKey()) {
+      btn.disabled = true;
+      hint.textContent = '尚未設定 Gemini API Key，仍可手寫並儲存今日評語。';
+      hint.classList.remove('hidden');
+      return;
+    }
+    btn.disabled = false;
+    hint.classList.add('hidden');
+  }
+
+  function abortNoteAi(reason) {
+    if (noteAiAbortController) {
+      noteAiAbortReason = reason;
+      noteAiAbortController.abort();
+    }
+  }
+
+  async function callGeminiDailyNote(targetDate) {
+    const apiKey = getApiKey();
+    if (!apiKey || !isValidAsciiKey(apiKey)) {
+      throw new Error('Gemini API Key 無效，請至設定檢查');
+    }
+
+    noteAiAbortController = new AbortController();
+    noteAiAbortReason = '';
+    const timer = setTimeout(() => {
+      noteAiAbortReason = 'timeout';
+      if (noteAiAbortController) noteAiAbortController.abort();
+    }, 25000);
+
+    const records = appState.recordsByDate[targetDate] || [];
+    const totals = calcDayTotals(targetDate);
+    const eff = getEffectiveGoals(targetDate);
+    const lines = records.map((r) => `- [${r.category}] ${r.name}：${r.kcal} kcal（P ${format1(r.pro)}g / C ${format1(r.carb)}g / F ${format1(r.fat)}g）`);
+
+    const promptText = [
+      `日期：${targetDate}`,
+      `今日目標：熱量上限 ${eff.calMax} kcal（${eff.isDynamic ? '動態紅線' : '固定上限'}），蛋白質 ${eff.proMin}–${eff.proMax}g，碳水上限 ${eff.carbTarget}g，脂肪上限 ${eff.fatTarget}g`,
+      `今日總計：熱量 ${totals.kcal} kcal，蛋白質 ${format1(totals.pro)}g，碳水 ${format1(totals.carb)}g，脂肪 ${format1(totals.fat)}g`,
+      '餐點明細：',
+      ...lines
+    ].join('\n');
+
+    const payload = {
+      systemInstruction: {
+        parts: [{
+          text: '你是台灣專業減脂營養師。請根據使用者今日完整進食內容與目標，以繁體中文（台灣慣用語）產出 2 到 3 句純文字總結評語，包含表現亮點與具體可執行的調整建議。禁止使用 Markdown 語法（如粗體、標題符號）與任何 Emoji。'
+        }]
+      },
+      contents: [{ role: 'user', parts: [{ text: promptText }] }],
+      generationConfig: {
+        responseMimeType: 'text/plain',
+        thinkingConfig: { thinkingLevel: 'minimal' }
+      }
+    };
+
+    try {
+      const res = await fetch(GEMINI_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
+        body: JSON.stringify(payload),
+        signal: noteAiAbortController.signal
+      });
+
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) throw new Error('API Key 無效或無權限');
+        if (res.status === 429) throw new Error('API 呼叫次數過多，請稍後再試');
+        if (res.status === 404) throw new Error('找不到 Gemini 模型端點');
+        if (res.status === 400) throw new Error('請求格式遭拒');
+        throw new Error(`AI 服務異常 (${res.status})`);
+      }
+
+      const data = await res.json();
+      if (data.promptFeedback && data.promptFeedback.blockReason) {
+        throw new Error(`內容遭安全政策攔截 (${data.promptFeedback.blockReason})`);
+      }
+      const candidate = data.candidates && data.candidates[0];
+      if (!candidate) throw new Error('AI 未回傳有效評語');
+      if (candidate.finishReason && candidate.finishReason !== 'STOP') {
+        throw new Error(`AI 回應未正常完成 (${candidate.finishReason})`);
+      }
+
+      const resParts = (candidate.content && candidate.content.parts) || [];
+      const text = resParts
+        .filter((p) => p && !p.thought && typeof p.text === 'string')
+        .map((p) => p.text)
+        .join('')
+        .trim();
+
+      if (!text) throw new Error('AI 未回傳評語文字');
+      return text;
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        if (noteAiAbortReason === 'date_change' || noteAiAbortReason === 'reset') {
+          throw new Error('__ABORTED_NOTE_AI__');
+        }
+        throw new Error('AI 生成評語逾時（超過 25 秒），請再試一次');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      noteAiAbortController = null;
+      noteAiAbortReason = '';
+    }
+  }
+
+  async function handleAiDailyNote() {
+    if (isNoteAiBusy || !ensureWritable()) return;
+    const targetDate = selectedDate;
+    const records = appState.recordsByDate[targetDate] || [];
+    if (records.length === 0) {
+      showToast('請先記錄至少一筆餐點', 'error');
+      return;
+    }
+
+    setNoteAiBusy(true);
+    let generatedText = '';
+    try {
+      generatedText = await callGeminiDailyNote(targetDate);
+    } catch (err) {
+      setNoteAiBusy(false);
+      if (err && err.message !== '__ABORTED_NOTE_AI__') {
+        showToast(err.message || 'AI 生成評語失敗', 'error');
+      }
+      return;
+    }
+
+    setNoteAiBusy(false);
+    if (targetDate !== selectedDate) return;
+
+    const area = document.getElementById('note-textarea');
+    const existingTrimmed = area.value.trim();
+    if (existingTrimmed && existingTrimmed !== generatedText) {
+      const yes = await askConfirm('目前已有評語內容，確定要以新生成的 AI 評語覆蓋嗎？', '覆蓋評語');
+      if (!yes || targetDate !== selectedDate) return;
+    }
+
+    if (!appState.notesByDate) appState.notesByDate = {};
+    const prevNote = appState.notesByDate[targetDate] ? { ...appState.notesByDate[targetDate] } : undefined;
+    appState.notesByDate[targetDate] = { text: generatedText, updatedAt: Date.now() };
+    area.value = generatedText;
+
+    if (!persistState()) {
+      if (prevNote) appState.notesByDate[targetDate] = prevNote;
+      else delete appState.notesByDate[targetDate];
+      updateNoteDraftHint();
+      return;
+    }
+
+    document.getElementById('note-draft-hint').classList.add('hidden');
+    showToast('已生成並儲存今日評語');
+  }
+
+  function saveNote() {
+    if (isNoteAiBusy || !ensureWritable()) return;
+    const trimmed = document.getElementById('note-textarea').value.trim();
+    if (!appState.notesByDate) appState.notesByDate = {};
+    const existing = appState.notesByDate[selectedDate];
+
+    if ((!existing && trimmed === '') || (existing && existing.text === trimmed)) {
+      document.getElementById('note-textarea').value = trimmed;
+      document.getElementById('note-draft-hint').classList.add('hidden');
+      showToast('評語內容無異動');
+      return;
+    }
+
+    const prevNote = existing ? { ...existing } : undefined;
+    appState.notesByDate[selectedDate] = { text: trimmed, updatedAt: Date.now() };
+
+    if (!persistState()) {
+      if (prevNote) appState.notesByDate[selectedDate] = prevNote;
+      else delete appState.notesByDate[selectedDate];
+      updateNoteDraftHint();
+      return;
+    }
+
+    document.getElementById('note-textarea').value = trimmed;
+    document.getElementById('note-draft-hint').classList.add('hidden');
+    showToast(trimmed ? '已儲存今日評語' : '已清除今日評語');
   }
 
   // -------------------- GitHub Gist 跨裝置同步 --------------------
@@ -1952,6 +2682,21 @@
       ? { ...local.activeKcalByDate, ...remote.activeKcalByDate }
       : { ...remote.activeKcalByDate, ...local.activeKcalByDate };
 
+    const mergedNotes = {};
+    const allNoteDates = new Set([
+      ...Object.keys(local.notesByDate || {}),
+      ...Object.keys(remote.notesByDate || {})
+    ]);
+    for (const d of allNoteDates) {
+      const ln = local.notesByDate ? local.notesByDate[d] : undefined;
+      const rn = remote.notesByDate ? remote.notesByDate[d] : undefined;
+      if (ln && !rn) mergedNotes[d] = { ...ln };
+      else if (!ln && rn) mergedNotes[d] = { ...rn };
+      else if (ln && rn) {
+        mergedNotes[d] = (ln.updatedAt || 0) >= (rn.updatedAt || 0) ? { ...ln } : { ...rn };
+      }
+    }
+
     return {
       initialized: true,
       updatedAt: Date.now(),
@@ -1960,7 +2705,8 @@
       recordsByDate: mergedRecords,
       favorites: remoteNewer ? [...remote.favorites] : [...local.favorites],
       hiddenFavorites: Array.from(new Set([...(local.hiddenFavorites || []), ...(remote.hiddenFavorites || [])])),
-      deletedIds: mergedDeleted
+      deletedIds: mergedDeleted,
+      notesByDate: mergedNotes
     };
   }
 
@@ -2028,17 +2774,21 @@
 
       if (mode === 'pull') {
         if (!remoteState) throw new Error('雲端 Gist 內沒有有效的備份檔案');
+        abortNoteAi('reset');
         isReadOnlyMode = false;
         corruptRawString = '';
         safeRemoveItem(CORRUPT_BACKUP_KEY);
         appState = remoteState;
         if (!persistState()) return;
+        await cleanupOrphanPhotos();
       } else {
+        if (mode === 'merge') abortNoteAi('reset');
         const nextState = (mode === 'merge' && remoteState)
           ? mergeSyncStates(appState, remoteState)
           : { ...appState, updatedAt: Date.now() };
         appState = nextState;
         if (!persistState()) return;
+        if (mode === 'merge') await cleanupOrphanPhotos();
 
         const bodyPayload = {
           description: 'Daily Calorie Tracker Sync Data',
@@ -2075,6 +2825,7 @@
       document.getElementById('sync-last-time').textContent = `上次同步 ${syncLabel}`;
 
       syncActiveInputFromState();
+      syncNoteInputFromState();
       renderAll();
       showToast(mode === 'pull' ? '已從雲端還原資料' : 'GitHub 雲端同步完成');
     } catch (err) {
@@ -2151,13 +2902,16 @@
     const yes = await askConfirm('匯入將覆蓋目前的飲食與運動紀錄，確定繼續嗎？', '確認匯入還原');
     if (!yes) return;
 
+    abortNoteAi('reset');
     isReadOnlyMode = false;
     corruptRawString = '';
     safeRemoveItem(CORRUPT_BACKUP_KEY);
     appState = norm.state;
 
     if (persistState()) {
+      await cleanupOrphanPhotos();
       syncActiveInputFromState();
+      syncNoteInputFromState();
       closeModal('modal-settings');
       const m = norm.meta;
       const notes = [];
@@ -2171,14 +2925,23 @@
 
   async function handleClearAllRecords() {
     if (!ensureWritable()) return;
-    const yes = await askConfirm('確定要清空所有飲食與運動紀錄嗎？此動作無法復原。', '一鍵清空紀錄');
+    const yes = await askConfirm('確定要清空所有飲食紀錄、運動大卡與每日進食評語嗎？此動作無法復原。', '一鍵清空紀錄');
     if (!yes) return;
+    abortNoteAi('reset');
     appState.recordsByDate = {};
     appState.activeKcalByDate = {};
+    const now = Date.now();
+    if (isPlainObject(appState.notesByDate)) {
+      for (const k of Object.keys(appState.notesByDate)) {
+        appState.notesByDate[k] = { text: '', updatedAt: now };
+      }
+    }
     if (persistState()) {
+      await idbClearAllPhotos();
       syncActiveInputFromState();
+      syncNoteInputFromState();
       closeModal('modal-settings');
-      showToast('已清空所有飲食與運動紀錄');
+      showToast('已清空所有飲食、運動與評語紀錄');
       renderAll();
     }
   }
@@ -2243,12 +3006,15 @@
     document.getElementById('btn-corrupt-reset').addEventListener('click', async () => {
       const yes = await askConfirm('確定放棄損毀的本機資料並重置為空白狀態嗎？', '確認重置');
       if (!yes) return;
+      abortNoteAi('reset');
       isReadOnlyMode = false;
       corruptRawString = '';
       safeRemoveItem(CORRUPT_BACKUP_KEY);
       appState = createEmptyState();
       if (persistState()) {
+        await idbClearAllPhotos();
         syncActiveInputFromState();
+        syncNoteInputFromState();
         showToast('已重置為空白狀態');
         renderAll();
       }
@@ -2256,13 +3022,15 @@
 
     // 日期切換
     const onDateChanged = (nextDate) => {
-      if (nextDate === selectedDate) return;
+      if (isAiConfirmSaving || nextDate === selectedDate) return;
       selectedDate = nextDate;
       if (aiAbortController) {
         aiAbortReason = 'date_change';
         aiAbortController.abort();
       }
+      abortNoteAi('date_change');
       syncActiveInputFromState();
+      syncNoteInputFromState();
       renderAll();
     };
 
@@ -2353,6 +3121,9 @@
       try {
         const dataUrl = await compressImageToDataUrl(file);
         pendingPhotoDataUrl = dataUrl;
+        if (!document.getElementById('ai-preview-card').classList.contains('hidden')) {
+          previewPhotoDataUrl = dataUrl;
+        }
         document.getElementById('ai-photo-preview-img').src = dataUrl;
         document.getElementById('ai-photo-preview-wrap').classList.remove('hidden');
       } catch {
@@ -2370,10 +3141,43 @@
     });
     document.getElementById('btn-confirm-preview').addEventListener('click', confirmAiPreview);
 
-    // 手動輸入與編輯
+    // 手動輸入與編輯（含照片上傳／移除）
     document.getElementById('btn-open-manual').addEventListener('click', () => openMealModal(selectedDate, null));
     document.getElementById('btn-save-meal').addEventListener('click', saveMealModal);
     document.getElementById('btn-delete-meal').addEventListener('click', deleteMealFromModal);
+
+    document.getElementById('meal-photo-input').addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (!file) return;
+      const token = ++modalPhotoToken;
+      try {
+        const blob = await compressImageToPhotoBlob(file);
+        if (token !== modalPhotoToken) return;
+        clearModalPhotoPreview();
+        pendingModalBlob = blob;
+        photoAction = 'replace';
+        modalPreviewUrl = URL.createObjectURL(blob);
+        document.getElementById('meal-photo-preview-img').src = modalPreviewUrl;
+        document.getElementById('meal-photo-preview-wrap').classList.remove('hidden');
+        document.getElementById('btn-meal-remove-photo').classList.remove('hidden');
+      } catch {
+        if (token !== modalPhotoToken) return;
+        showToast('無法讀取該圖片格式，請改用 JPG/PNG', 'error');
+      }
+    });
+
+    document.getElementById('btn-meal-remove-photo').addEventListener('click', () => {
+      modalPhotoToken++;
+      clearModalPhotoPreview();
+      pendingModalBlob = null;
+      photoAction = 'remove';
+    });
+
+    // 每日進食總結評語
+    document.getElementById('note-textarea').addEventListener('input', updateNoteDraftHint);
+    document.getElementById('btn-save-note').addEventListener('click', saveNote);
+    document.getElementById('btn-ai-daily-note').addEventListener('click', handleAiDailyNote);
 
     // 圖卡預覽與分享
     document.getElementById('btn-generate-card').addEventListener('click', generateDailyCard);
@@ -2456,13 +3260,20 @@
     });
 
     // 連線狀態監聽
-    window.addEventListener('online', updateAiAvailabilityUI);
-    window.addEventListener('offline', updateAiAvailabilityUI);
+    window.addEventListener('online', () => {
+      updateAiAvailabilityUI();
+      updateNoteAiAvailabilityUI();
+    });
+    window.addEventListener('offline', () => {
+      updateAiAvailabilityUI();
+      updateNoteAiAvailabilityUI();
+    });
   }
 
   function init() {
     loadInitialState();
     syncActiveInputFromState();
+    syncNoteInputFromState();
     bindEvents();
     initServiceWorker();
     renderAll();
