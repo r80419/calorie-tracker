@@ -302,7 +302,7 @@
         <div id="note-rule-summary" class="rule-summary-box tabular-nums">今日尚未記錄餐點。</div>
 
         <div class="field-group">
-          <textarea id="note-textarea" rows="3" class="textarea-input" placeholder="手寫今日飲食心得、飽足感或明天調整方向..."></textarea>
+          <textarea id="note-textarea" rows="6" class="textarea-input" placeholder="手寫今日飲食心得、飽足感或明天調整方向..."></textarea>
           <div id="note-draft-hint" class="draft-hint hidden">尚未儲存評語</div>
           <div id="note-ai-hint" class="label-xs hidden"></div>
         </div>
@@ -413,6 +413,23 @@
           <canvas id="trendChart"></canvas>
         </div>
         <div id="trend-chart-fallback" class="empty-state hidden">目前無法載入圖表元件，請確認已連線並重新載入。</div>
+      </div>
+
+      <div class="card space-y-md">
+        <div class="card-header-row">
+          <div>
+            <h3 class="card-title">AI 營養師三日趨勢診斷</h3>
+            <p class="label-xs">手動點擊才呼叫 API（建議每日分析一次以節省額度）</p>
+          </div>
+          <span id="trend-note-status-badge" class="badge-tag">尚未分析</span>
+        </div>
+
+        <div id="trend-note-body" class="rule-summary-box trend-note-box">點擊下方按鈕，由 AI 營養師為您總結近三日熱量波動與調整建議。</div>
+        <div id="trend-ai-hint" class="label-xs hidden"></div>
+
+        <div class="note-actions-row">
+          <button id="btn-ai-trend-note" type="button" class="btn btn-primary btn-sm">AI 分析近三日趨勢</button>
+        </div>
       </div>
     </section>
   </main>

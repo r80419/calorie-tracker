@@ -46,10 +46,13 @@
   let modalPreviewUrl = '';
   let isMealSaving = false;
 
-  // 每日進食評語 AI 狀態
+  // 每日進食評語與三日趨勢 AI 狀態
   let isNoteAiBusy = false;
   let noteAiAbortController = null;
   let noteAiAbortReason = '';
+  let isTrendAiBusy = false;
+  let trendAiAbortController = null;
+  let trendAiAbortReason = '';
 
   // Chart / Card / Modal 暫存
   let trendChartInstance = null;
@@ -363,7 +366,8 @@
       favorites: [],
       hiddenFavorites: [],
       deletedIds: {},
-      notesByDate: {}
+      notesByDate: {},
+      trendNotesByDate: {}
     };
   }
 
@@ -549,6 +553,19 @@
       }
     }
 
+    const cleanTrendNotesByDate = {};
+    if (isPlainObject(raw.trendNotesByDate)) {
+      for (const [dateKey, noteObj] of Object.entries(raw.trendNotesByDate)) {
+        if (!isValidDateISO(dateKey) || !isPlainObject(noteObj)) continue;
+        if (typeof noteObj.text !== 'string') continue;
+        const ts = parseStrictNonNeg(noteObj.updatedAt);
+        cleanTrendNotesByDate[dateKey] = {
+          text: noteObj.text,
+          updatedAt: ts === null ? 0 : roundInt(ts)
+        };
+      }
+    }
+
     return {
       ok: true,
       state: {
@@ -560,7 +577,8 @@
         favorites,
         hiddenFavorites,
         deletedIds: cleanDeletedIds,
-        notesByDate: cleanNotesByDate
+        notesByDate: cleanNotesByDate,
+        trendNotesByDate: cleanTrendNotesByDate
       },
       meta: { skippedBadDays, skippedBadItems, excludedCardio, fixedNutrientFields, favFormatWarn }
     };
@@ -1190,7 +1208,10 @@
     diffValEl.textContent = dInt >= 0 ? `剩餘 ${formatInt(dInt)} kcal` : `超出 ${formatInt(Math.abs(dInt))} kcal`;
     diffValEl.classList.toggle('is-over', dInt < 0);
 
-    // 僅在分頁三處於顯示狀態時初始化或更新 Chart.js
+    // 僅在分頁三處於顯示狀態時初始化或更新 Chart.js 與趨勢診斷卡
+    if (activeTab !== 'tab-trend') return;
+    renderTrendNoteCard();
+    updateTrendAiAvailabilityUI();
     if (activeTab !== 'tab-trend') return;
 
     const wrap = document.getElementById('trend-chart-wrap');
@@ -2372,7 +2393,8 @@
       favorites: appState.favorites,
       hiddenFavorites: appState.hiddenFavorites,
       deletedIds: appState.deletedIds || {},
-      notesByDate: appState.notesByDate || {}
+      notesByDate: appState.notesByDate || {},
+      trendNotesByDate: appState.trendNotesByDate || {}
     }, null, 2);
   }
 
@@ -2505,7 +2527,13 @@
     const payload = {
       systemInstruction: {
         parts: [{
-          text: '你是台灣專業減脂營養師。請根據使用者今日完整進食內容與目標，以繁體中文（台灣慣用語）產出 2 到 3 句純文字總結評語，包含表現亮點與具體可執行的調整建議。禁止使用 Markdown 語法（如粗體、標題符號）與任何 Emoji。'
+          text: [
+            '你是台灣經驗豐富的減脂營養師，請用自然親切、專業務實的口吻分析使用者今日進食內容。',
+            '請嚴格使用純文字分三段輸出（禁止 Markdown 粗體/標題符號與任何 Emoji），結構如下：',
+            '① 今日亮點：（具體肯定今天吃得好的品項與熱量/蛋白質表現，1–2句）',
+            '② 營養結構與油脂／碳水診斷：（點出哪一餐或哪個品項油脂/碳水偏高、蛋白質分配是否均勻，1–2句）',
+            '③ 下一餐的具體替換建議：（依剩餘熱量與蛋白質額度，給出台灣常見外食或超商可直接執行的具體食物替換或搭配，1–2句）'
+          ].join('\n')
         }]
       },
       contents: [{ role: 'user', parts: [{ text: promptText }] }],
@@ -2643,6 +2671,193 @@
     showToast(trimmed ? '已儲存今日評語' : '已清除今日評語');
   }
 
+  // -------------------- 三日趨勢 AI 營養師診斷（手動觸發） --------------------
+  function renderTrendNoteCard() {
+    const existing = appState.trendNotesByDate && appState.trendNotesByDate[selectedDate];
+    const hasText = Boolean(existing && existing.text && existing.text.trim());
+    document.getElementById('trend-note-status-badge').textContent = hasText ? '今日已分析' : '尚未分析';
+    document.getElementById('trend-note-body').textContent = hasText
+      ? existing.text
+      : '點擊下方按鈕，由 AI 營養師為您總結近三日熱量波動與調整建議。';
+  }
+
+  function setTrendAiBusy(busy) {
+    isTrendAiBusy = busy;
+    const btn = document.getElementById('btn-ai-trend-note');
+    btn.disabled = busy;
+    btn.textContent = busy ? '分析中...' : 'AI 分析近三日趨勢';
+    if (!busy) updateTrendAiAvailabilityUI();
+  }
+
+  function updateTrendAiAvailabilityUI() {
+    const btn = document.getElementById('btn-ai-trend-note');
+    const hint = document.getElementById('trend-ai-hint');
+    if (isTrendAiBusy) {
+      btn.disabled = true;
+      btn.textContent = '分析中...';
+      hint.classList.add('hidden');
+      return;
+    }
+    btn.textContent = 'AI 分析近三日趨勢';
+    const dates = [shiftDateISO(selectedDate, -2), shiftDateISO(selectedDate, -1), selectedDate];
+    const hasAnyMeal = dates.some((d) => (appState.recordsByDate[d] || []).length > 0);
+    if (!hasAnyMeal) {
+      btn.disabled = true;
+      hint.textContent = '近三日尚無飲食紀錄，請先記錄餐點後再分析。';
+      hint.classList.remove('hidden');
+      return;
+    }
+    if (navigator.onLine === false) {
+      btn.disabled = true;
+      hint.textContent = '目前為離線狀態，無法進行 AI 趨勢分析。';
+      hint.classList.remove('hidden');
+      return;
+    }
+    if (!getApiKey()) {
+      btn.disabled = true;
+      hint.textContent = '尚未設定 Gemini API Key，請至右上角「設定」填入。';
+      hint.classList.remove('hidden');
+      return;
+    }
+    btn.disabled = false;
+    hint.classList.add('hidden');
+  }
+
+  function abortTrendAi(reason) {
+    if (trendAiAbortController) {
+      trendAiAbortReason = reason;
+      trendAiAbortController.abort();
+    }
+  }
+
+  async function callGeminiTrendNote(targetDate) {
+    const apiKey = getApiKey();
+    if (!apiKey || !isValidAsciiKey(apiKey)) {
+      throw new Error('Gemini API Key 無效，請至設定檢查');
+    }
+
+    trendAiAbortController = new AbortController();
+    trendAiAbortReason = '';
+    const timer = setTimeout(() => {
+      trendAiAbortReason = 'timeout';
+      if (trendAiAbortController) trendAiAbortController.abort();
+    }, 25000);
+
+    const dates = [shiftDateISO(targetDate, -2), shiftDateISO(targetDate, -1), targetDate];
+    const daySummaries = dates.map((d) => {
+      const records = appState.recordsByDate[d] || [];
+      const totals = calcDayTotals(d);
+      const eff = getEffectiveGoals(d);
+      if (records.length === 0) return `${d}：無飲食紀錄（紅線上限 ${eff.calMax} kcal）`;
+      const names = records.map((r) => `${r.name}(${r.kcal})`).join('、');
+      return `${d}：攝取 ${totals.kcal}/${eff.calMax} kcal（運動 ${eff.active}）、P ${format1(totals.pro)}g / C ${format1(totals.carb)}g / F ${format1(totals.fat)}g｜餐點：${names}`;
+    });
+
+    const payload = {
+      systemInstruction: {
+        parts: [{
+          text: [
+            '你是台灣經驗豐富的減脂營養師。請根據使用者近三日的熱量、運動與三大營養素趨勢，用繁體中文（台灣慣用語）產出純文字分析（禁止 Markdown 符號與 Emoji）。',
+            '請分兩段簡潔回覆：',
+            '① 三日節奏總評：（評估這三天的熱量波動、累積赤字與蛋白質穩定度，2句）',
+            '② 接下來 1–2 天調整方向：（給出具體飲食或碳水/油脂平衡建議，1–2句）'
+          ].join('\n')
+        }]
+      },
+      contents: [{ role: 'user', parts: [{ text: `近三日紀錄（${dates[0]} ～ ${dates[2]}）：\n${daySummaries.join('\n')}` }] }],
+      generationConfig: {
+        responseMimeType: 'text/plain',
+        thinkingConfig: { thinkingLevel: 'minimal' }
+      }
+    };
+
+    try {
+      const res = await fetch(GEMINI_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
+        body: JSON.stringify(payload),
+        signal: trendAiAbortController.signal
+      });
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) throw new Error('API Key 無效或無權限');
+        if (res.status === 429) throw new Error('API 呼叫次數過多，請稍後再試');
+        if (res.status === 404) throw new Error('找不到 Gemini 模型端點');
+        if (res.status === 400) throw new Error('請求格式遭拒');
+        throw new Error(`AI 服務異常 (${res.status})`);
+      }
+      const data = await res.json();
+      if (data.promptFeedback && data.promptFeedback.blockReason) {
+        throw new Error(`內容遭安全政策攔截 (${data.promptFeedback.blockReason})`);
+      }
+      const candidate = data.candidates && data.candidates[0];
+      if (!candidate) throw new Error('AI 未回傳有效結果');
+      if (candidate.finishReason && candidate.finishReason !== 'STOP') {
+        throw new Error(`AI 回應未正常完成 (${candidate.finishReason})`);
+      }
+      const resParts = (candidate.content && candidate.content.parts) || [];
+      const text = resParts
+        .filter((p) => p && !p.thought && typeof p.text === 'string')
+        .map((p) => p.text)
+        .join('')
+        .trim();
+      if (!text) throw new Error('AI 未回傳趨勢建議');
+      return text;
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        if (trendAiAbortReason === 'date_change' || trendAiAbortReason === 'reset') {
+          throw new Error('__ABORTED_TREND_AI__');
+        }
+        throw new Error('AI 趨勢分析逾時（超過 25 秒），請再試一次');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      trendAiAbortController = null;
+      trendAiAbortReason = '';
+    }
+  }
+
+  async function handleAiTrendNote() {
+    if (isTrendAiBusy || !ensureWritable()) return;
+    const targetDate = selectedDate;
+    const existing = appState.trendNotesByDate && appState.trendNotesByDate[targetDate];
+    if (existing && existing.text && existing.text.trim()) {
+      const yes = await askConfirm('今日已分析過近三日趨勢，確定要重新呼叫 API 並覆蓋嗎？', '重新分析趨勢');
+      if (!yes || targetDate !== selectedDate) return;
+    }
+
+    setTrendAiBusy(true);
+    let resultText = '';
+    try {
+      resultText = await callGeminiTrendNote(targetDate);
+    } catch (err) {
+      setTrendAiBusy(false);
+      if (err && err.message !== '__ABORTED_TREND_AI__') {
+        showToast(err.message || 'AI 趨勢分析失敗', 'error');
+      }
+      return;
+    }
+
+    setTrendAiBusy(false);
+    if (targetDate !== selectedDate) return;
+
+    if (!appState.trendNotesByDate) appState.trendNotesByDate = {};
+    const prev = appState.trendNotesByDate[targetDate] ? { ...appState.trendNotesByDate[targetDate] } : undefined;
+    appState.trendNotesByDate[targetDate] = { text: resultText, updatedAt: Date.now() };
+
+    if (!persistState()) {
+      if (prev) appState.trendNotesByDate[targetDate] = prev;
+      else delete appState.trendNotesByDate[targetDate];
+      return;
+    }
+
+    renderTrendNoteCard();
+    showToast('已完成三日趨勢分析');
+  }
+
   // -------------------- GitHub Gist 跨裝置同步 --------------------
   function mergeSyncStates(local, remote) {
     const mergedDeleted = { ...(local.deletedIds || {}) };
@@ -2697,6 +2912,21 @@
       }
     }
 
+    const mergedTrendNotes = {};
+    const allTrendDates = new Set([
+      ...Object.keys(local.trendNotesByDate || {}),
+      ...Object.keys(remote.trendNotesByDate || {})
+    ]);
+    for (const d of allTrendDates) {
+      const ln = local.trendNotesByDate ? local.trendNotesByDate[d] : undefined;
+      const rn = remote.trendNotesByDate ? remote.trendNotesByDate[d] : undefined;
+      if (ln && !rn) mergedTrendNotes[d] = { ...ln };
+      else if (!ln && rn) mergedTrendNotes[d] = { ...rn };
+      else if (ln && rn) {
+        mergedTrendNotes[d] = (ln.updatedAt || 0) >= (rn.updatedAt || 0) ? { ...ln } : { ...rn };
+      }
+    }
+
     return {
       initialized: true,
       updatedAt: Date.now(),
@@ -2706,7 +2936,8 @@
       favorites: remoteNewer ? [...remote.favorites] : [...local.favorites],
       hiddenFavorites: Array.from(new Set([...(local.hiddenFavorites || []), ...(remote.hiddenFavorites || [])])),
       deletedIds: mergedDeleted,
-      notesByDate: mergedNotes
+      notesByDate: mergedNotes,
+      trendNotesByDate: mergedTrendNotes
     };
   }
 
@@ -2775,6 +3006,7 @@
       if (mode === 'pull') {
         if (!remoteState) throw new Error('雲端 Gist 內沒有有效的備份檔案');
         abortNoteAi('reset');
+        abortTrendAi('reset');
         isReadOnlyMode = false;
         corruptRawString = '';
         safeRemoveItem(CORRUPT_BACKUP_KEY);
@@ -2782,7 +3014,10 @@
         if (!persistState()) return;
         await cleanupOrphanPhotos();
       } else {
-        if (mode === 'merge') abortNoteAi('reset');
+        if (mode === 'merge') {
+          abortNoteAi('reset');
+          abortTrendAi('reset');
+        }
         const nextState = (mode === 'merge' && remoteState)
           ? mergeSyncStates(appState, remoteState)
           : { ...appState, updatedAt: Date.now() };
@@ -2903,6 +3138,7 @@
     if (!yes) return;
 
     abortNoteAi('reset');
+    abortTrendAi('reset');
     isReadOnlyMode = false;
     corruptRawString = '';
     safeRemoveItem(CORRUPT_BACKUP_KEY);
@@ -2928,12 +3164,18 @@
     const yes = await askConfirm('確定要清空所有飲食紀錄、運動大卡與每日進食評語嗎？此動作無法復原。', '一鍵清空紀錄');
     if (!yes) return;
     abortNoteAi('reset');
+    abortTrendAi('reset');
     appState.recordsByDate = {};
     appState.activeKcalByDate = {};
     const now = Date.now();
     if (isPlainObject(appState.notesByDate)) {
       for (const k of Object.keys(appState.notesByDate)) {
         appState.notesByDate[k] = { text: '', updatedAt: now };
+      }
+    }
+    if (isPlainObject(appState.trendNotesByDate)) {
+      for (const k of Object.keys(appState.trendNotesByDate)) {
+        appState.trendNotesByDate[k] = { text: '', updatedAt: now };
       }
     }
     if (persistState()) {
@@ -3007,6 +3249,7 @@
       const yes = await askConfirm('確定放棄損毀的本機資料並重置為空白狀態嗎？', '確認重置');
       if (!yes) return;
       abortNoteAi('reset');
+      abortTrendAi('reset');
       isReadOnlyMode = false;
       corruptRawString = '';
       safeRemoveItem(CORRUPT_BACKUP_KEY);
@@ -3029,6 +3272,7 @@
         aiAbortController.abort();
       }
       abortNoteAi('date_change');
+      abortTrendAi('date_change');
       syncActiveInputFromState();
       syncNoteInputFromState();
       renderAll();
@@ -3174,10 +3418,11 @@
       photoAction = 'remove';
     });
 
-    // 每日進食總結評語
+    // 每日進食總結評語與三日趨勢診斷
     document.getElementById('note-textarea').addEventListener('input', updateNoteDraftHint);
     document.getElementById('btn-save-note').addEventListener('click', saveNote);
     document.getElementById('btn-ai-daily-note').addEventListener('click', handleAiDailyNote);
+    document.getElementById('btn-ai-trend-note').addEventListener('click', handleAiTrendNote);
 
     // 圖卡預覽與分享
     document.getElementById('btn-generate-card').addEventListener('click', generateDailyCard);
@@ -3263,10 +3508,12 @@
     window.addEventListener('online', () => {
       updateAiAvailabilityUI();
       updateNoteAiAvailabilityUI();
+      updateTrendAiAvailabilityUI();
     });
     window.addEventListener('offline', () => {
       updateAiAvailabilityUI();
       updateNoteAiAvailabilityUI();
+      updateTrendAiAvailabilityUI();
     });
   }
 
